@@ -156,7 +156,7 @@ class WidgetPlaybackObserver internal constructor(
     private val partyFollowingFlow: Flow<Boolean>,
     private val libraryFlow: Flow<LibraryAuthoritativeSnapshot>,
     private val customCoversFlow: Flow<CustomCoversState>,
-    private val artworkLoader: suspend (trackId: String?, albumId: String?, artworkUri: String?) -> WidgetArtworkResult,
+    private val artworkLoader: suspend (artworkUri: String?, trackId: String?, albumId: String?) -> WidgetArtworkResult,
     private val resumeLoader: suspend () -> WidgetTrackSnapshot?,
     private val snapshotWriter: suspend (state: WidgetDisplayState?, clearedByEmpty: Boolean) -> Boolean,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -175,7 +175,7 @@ class WidgetPlaybackObserver internal constructor(
         partyFollowingFlow = party.following,
         libraryFlow = library.authoritative.map { LibraryAuthoritativeSnapshot(it.state.likedIds, it.ready) },
         customCoversFlow = customCoversFlow,
-        artworkLoader = WidgetArtworkLoader(context)::load,
+        artworkLoader = createArtworkLoader(WidgetArtworkLoader(context)),
         resumeLoader = { loadResumeFallback(context) },
         snapshotWriter = { state, clearedByEmpty -> persistSnapshot(context, state, clearedByEmpty) },
     )
@@ -575,7 +575,7 @@ class WidgetPlaybackObserver internal constructor(
 
         artworkJob = scope.launch {
             val loaded = try {
-                artworkLoader(state.trackId, state.albumId, state.artworkUri)
+                artworkLoader(state.artworkUri, state.trackId, state.albumId)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -656,6 +656,17 @@ class WidgetPlaybackObserver internal constructor(
         private const val CLEARED_EMPTY_KEY = "C:EMPTY"
         private const val CLEARED_NONE_KEY = "C:NONE"
         private val SKIP_STEP = PersistStep(state = null, key = "", clearedByEmpty = false)
+
+        internal fun createArtworkLoader(
+            loader: WidgetArtworkLoader,
+        ): suspend (artworkUri: String?, trackId: String?, albumId: String?) -> WidgetArtworkResult =
+            { artworkUri, trackId, albumId ->
+                loader.load(
+                    artworkUri = artworkUri,
+                    trackId = trackId,
+                    albumId = albumId,
+                )
+            }
 
         fun ConnectPlayback.toRemoteSnapshot(): RemotePlaybackSnapshot? {
             val t = track ?: return null

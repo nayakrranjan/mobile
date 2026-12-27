@@ -3,6 +3,7 @@ package st.monochrome.app.widget
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Looper
 import androidx.media3.common.MediaItem
@@ -13,6 +14,7 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -23,6 +25,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +39,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import st.monochrome.app.data.CoverArt
 import st.monochrome.core.CustomCoversState
 
 @RunWith(RobolectricTestRunner::class)
@@ -188,7 +194,7 @@ class WidgetPlaybackObserverTest {
         val paletteB = WidgetPaletteGenerator.fromSwatches(SwatchCandidates(dominant = 0xFF102030.toInt()))
 
         val observer = createObserver(
-            artworkLoader = { id, _, _ ->
+            artworkLoader = { _, id, _ ->
                 if (id == "a") {
                     try {
                         gateA.await()
@@ -242,7 +248,7 @@ class WidgetPlaybackObserverTest {
         val paletteB = WidgetPaletteGenerator.fromSwatches(SwatchCandidates(dominant = 0xFF223344.toInt()))
 
         val observer = createObserver(
-            artworkLoader = { id, _, _ ->
+            artworkLoader = { _, id, _ ->
                 if (id == "a") {
                     try {
                         gateA.await()
@@ -287,7 +293,7 @@ class WidgetPlaybackObserverTest {
     @Test
     fun artworkExceptionDoesNotTerminateObserverAndSubsequentUpdatesWork() {
         val observer = createObserver(
-            artworkLoader = { id, _, _ ->
+            artworkLoader = { _, id, _ ->
                 if (id == "fail") error("Simulated decode failure")
                 WidgetArtworkResult(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888), WidgetPaletteGenerator.DEFAULT)
             },
@@ -818,6 +824,99 @@ class WidgetPlaybackObserverTest {
         assertEquals("a2", observer.renderedState.value?.displayState?.trackId)
 
         observer.release()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun passesArtworkUriTrackIdAndAlbumIdInCorrectOrderAcrossObserverAndLoaderAdapter() {
+        val trackFile = File(context.cacheDir, "widget-regression-track-42.png")
+        val albumFile = File(context.cacheDir, "widget-regression-album-77.png")
+        fun writeSolidPng(file: File, colorArgb: Int) {
+            val bmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(colorArgb)
+            file.outputStream().use { out ->
+                assertTrue(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
+            }
+            bmp.recycle()
+        }
+
+        val capturedArgs = mutableListOf<Triple<String?, String?, String?>>()
+        val productionAdapter = WidgetPlaybackObserver.createArtworkLoader(WidgetArtworkLoader(context))
+
+        try {
+            writeSolidPng(trackFile, 0xFFD32F2F.toInt())
+            writeSolidPng(albumFile, 0xFF1976D2.toInt())
+
+            val observer = createObserver(
+                artworkLoader = { artworkUri, trackId, albumId ->
+                    capturedArgs.add(Triple(artworkUri, trackId, albumId))
+                    WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)
+                },
+            )
+            observer.setWidgetsPresent(true)
+
+            remoteFlow.value = RemotePlaybackSnapshot(
+                WidgetTrackSnapshot(
+                    trackId = "track-42",
+                    albumId = "album-77",
+                    title = "Regression Track",
+                    artist = "Regression Artist",
+                    artworkUri = "https://example.com/art-99.jpg",
+                    isPlaying = true,
+                    hasPrevious = false,
+                    hasNext = false,
+                ),
+            )
+            pumpMain()
+
+            assertEquals(1, capturedArgs.size)
+            val (passedUri, passedTrackId, passedAlbumId) = capturedArgs.single()
+            assertEquals("https://example.com/art-99.jpg", passedUri)
+            assertEquals("track-42", passedTrackId)
+            assertEquals("album-77", passedAlbumId)
+
+            observer.release()
+
+            // Exercise the actual production adapter end-to-end against deterministic local custom covers.
+            CoverArt.update(
+                CustomCoversState(
+                    tracks = mapOf("track-42" to trackFile.absolutePath),
+                    albums = mapOf("album-77" to albumFile.absolutePath),
+                    urls = emptyMap(),
+                ),
+            )
+            val trackResult = runBlocking {
+                withTimeout(5_000L) {
+                    productionAdapter(passedUri, passedTrackId, passedAlbumId)
+                }
+            }
+            val trackBitmap = trackResult.bitmap
+            assertNotNull("Expected track custom cover to decode via trackId slot", trackBitmap)
+            val trackCenter = trackBitmap!!.getPixel(trackBitmap.width / 2, trackBitmap.height / 2)
+            assertTrue("Expected crimson track cover pixel, was #${Integer.toHexString(trackCenter)}", Color.red(trackCenter) > Color.blue(trackCenter))
+
+            // Remove track-specific cover so albumId slot resolves the blue album cover cleanly offline.
+            CoverArt.update(
+                CustomCoversState(
+                    tracks = emptyMap(),
+                    albums = mapOf("album-77" to albumFile.absolutePath),
+                    urls = emptyMap(),
+                ),
+            )
+            val albumResult = runBlocking {
+                withTimeout(5_000L) {
+                    productionAdapter(passedUri, passedTrackId, passedAlbumId)
+                }
+            }
+            val albumBitmap = albumResult.bitmap
+            assertNotNull("Expected album custom cover to decode via albumId slot", albumBitmap)
+            val albumCenter = albumBitmap!!.getPixel(albumBitmap.width / 2, albumBitmap.height / 2)
+            assertTrue("Expected blue album cover pixel, was #${Integer.toHexString(albumCenter)}", Color.blue(albumCenter) > Color.red(albumCenter))
+        } finally {
+            CoverArt.update(CustomCoversState(emptyMap(), emptyMap(), emptyMap()))
+            trackFile.delete()
+            albumFile.delete()
+        }
     }
 
     private fun createObserver(

@@ -17,12 +17,12 @@ class CoreBridgeGatedTest {
         liked = emptyList(),
         albums = emptyList(),
         artists = emptyList(),
-        saved = emptyList(),
         history = emptyList(),
+        searches = emptyList(),
         quality = StreamQuality.LOSSLESS,
         autoplay = true,
-        recent = emptyList(),
-        excluded = emptyList(),
+        recents = emptyList(),
+        saved = emptyList(),
     )
 
     private fun sampleTrack(id: String) = Track(
@@ -32,7 +32,7 @@ class CoreBridgeGatedTest {
         albumId = null,
         albumTitle = null,
         artwork = null,
-        durationMs = 180_000,
+        durationMs = 180_000L,
         explicit = false,
         trackNumber = null,
         discNumber = null,
