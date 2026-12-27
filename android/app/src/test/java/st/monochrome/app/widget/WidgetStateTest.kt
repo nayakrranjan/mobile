@@ -18,6 +18,7 @@ class WidgetStateTest {
             artist = "Vincen García",
             artworkUri = "https://example.com/cover.jpg",
             isPlaying = true,
+            isLiked = true,
             hasPrevious = true,
             hasNext = true,
             source = WidgetPlaybackSource.LOCAL,
@@ -35,6 +36,7 @@ class WidgetStateTest {
         assertTrue(restored?.hasPrevious == true)
         assertTrue(restored?.hasNext == true)
         assertFalse("Cached snapshot must never report live playing state", restored?.isPlaying ?: true)
+        assertFalse("Cached snapshot must not treat stale favourite state as authoritative", restored?.isLiked ?: true)
         assertEquals(WidgetPlaybackSource.RESUME, restored?.source)
     }
 
@@ -66,10 +68,12 @@ class WidgetStateTest {
         )
         val duplicate = base.copy()
         val toggledPlay = base.copy(isPlaying = true)
+        val toggledLike = base.copy(isLiked = true)
         val switchedSource = base.copy(source = WidgetPlaybackSource.REMOTE)
 
         assertEquals(base.coalescingKey(), duplicate.coalescingKey())
         assertNotEquals(base.coalescingKey(), toggledPlay.coalescingKey())
+        assertNotEquals(base.coalescingKey(), toggledLike.coalescingKey())
         assertNotEquals(base.coalescingKey(), switchedSource.coalescingKey())
     }
 }

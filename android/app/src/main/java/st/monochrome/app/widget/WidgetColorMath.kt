@@ -177,6 +177,7 @@ object WidgetPaletteGenerator {
         disabledControlIconArgb = 0x57FFFFFF,
         playButtonBgArgb = 0xFFFFFFFF.toInt(),
         playButtonIconArgb = 0xFF111111.toInt(),
+        likeFilledArgb = 0xFFFF5E57.toInt(),
         placeholderBgArgb = 0xFF26262C.toInt(),
         placeholderIconArgb = 0x99FFFFFF.toInt(),
     )
@@ -254,6 +255,17 @@ object WidgetPaletteGenerator {
         )
 
         val borderArgb = if (useLightForeground) 0x24FFFFFF else 0x18000000
+        val coralHeart = 0xFFFF5E57.toInt()
+        val likeFilledArgb = if (
+            min(
+                WidgetColorMath.contrastRatio(coralHeart, bgStart),
+                WidgetColorMath.contrastRatio(coralHeart, bgEnd),
+            ) >= WidgetColorMath.MIN_ARTIST_CONTRAST
+        ) {
+            coralHeart
+        } else {
+            controlIcon
+        }
         val placeholderBg = WidgetColorMath.shiftLightness(
             bgStart,
             deltaL = if (useLightForeground) 0.08f else -0.07f,
@@ -277,6 +289,7 @@ object WidgetPaletteGenerator {
             disabledControlIconArgb = disabledControlIcon,
             playButtonBgArgb = playButtonBg,
             playButtonIconArgb = playButtonIcon,
+            likeFilledArgb = likeFilledArgb,
             placeholderBgArgb = placeholderBg,
             placeholderIconArgb = placeholderIcon,
         )

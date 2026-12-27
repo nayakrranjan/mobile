@@ -94,6 +94,17 @@ class WidgetColorMathTest {
         assertReadable(palette)
     }
 
+    @Test
+    fun redArtworkKeepsFilledHeartReadable() {
+        val redSwatches = SwatchCandidates(
+            dominant = 0xFF8B1A1A.toInt(),
+            darkMuted = 0xFF5A1414.toInt(),
+            vibrant = 0xFFE53935.toInt(),
+        )
+        val palette = WidgetPaletteGenerator.fromSwatches(redSwatches)
+        assertReadable(palette)
+    }
+
     private fun assertReadable(p: WidgetPalette) {
         for (bg in listOf(p.backgroundStartArgb, p.backgroundEndArgb)) {
             val titleContrast = WidgetColorMath.contrastRatio(p.titleColorArgb, bg)
@@ -105,5 +116,9 @@ class WidgetColorMathTest {
         }
         val playIconContrast = WidgetColorMath.contrastRatio(p.playButtonIconArgb, p.playButtonBgArgb)
         assertTrue("Play icon contrast $playIconContrast < ${WidgetColorMath.MIN_CONTROL_CONTRAST}", playIconContrast >= WidgetColorMath.MIN_CONTROL_CONTRAST)
+        for (bg in listOf(p.backgroundStartArgb, p.backgroundEndArgb)) {
+            val likeContrast = WidgetColorMath.contrastRatio(p.likeFilledArgb, bg)
+            assertTrue("Filled heart contrast $likeContrast < ${WidgetColorMath.MIN_ARTIST_CONTRAST}", likeContrast >= WidgetColorMath.MIN_ARTIST_CONTRAST)
+        }
     }
 }

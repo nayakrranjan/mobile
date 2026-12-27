@@ -2883,4 +2883,19 @@
         <item quantity="one">%1$s and %2$d other are typing…</item>
         <item quantity="other">%1$s and %2$d others are typing…</item>
     </plurals>
+
+    <!-- Label in the launcher widget picker for the 4x2 Now Playing widget. -->
+    <string name="widget_4x2_name">Now Playing</string>
+    <!-- Description in the launcher widget picker for the 4x2 Now Playing widget. -->
+    <string name="widget_4x2_description">Album art, track info, and playback controls</string>
+    <!-- Label in the launcher widget picker for the 2x2 Artwork widget. -->
+    <string name="widget_2x2_name">Now Playing Artwork</string>
+    <!-- Description in the launcher widget picker for the 2x2 Artwork widget. -->
+    <string name="widget_2x2_description">Full-bleed album art with track title and artist</string>
+    <!-- Shown on the home-screen widget when no track is loaded. -->
+    <string name="widget_nothing_playing">Nothing playing</string>
+    <!-- Subtitle shown on the home-screen widget when no track is loaded. -->
+    <string name="widget_tap_to_open">Tap to open Monochrome</string>
+    <!-- Content description for the album artwork on the home-screen widget. -->
+    <string name="widget_artwork_description">Album artwork</string>
 </resources>
