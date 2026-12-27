@@ -35,86 +35,14 @@ class WidgetRendererTest {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun rendersWidePlayingLikedStateWithoutOverlapAtMinimumDimensions() {
-        val artwork = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
-        val palette = WidgetPaletteGenerator.fromSwatches(
-            SwatchCandidates(dominant = 0xFF281C3A.toInt(), vibrant = 0xFFD94F3D.toInt()),
-        )
-        val state = WidgetDisplayState(
-            trackId = "1",
-            title = "Show Out With A Very Long Track Name",
-            artist = "Kid Cudi, Skepta, Pop Smoke",
-            artworkUri = "https://example.com/art.jpg",
-            isPlaying = true,
-            isLiked = true,
-            hasPrevious = true,
-            hasNext = true,
-            source = WidgetPlaybackSource.LOCAL,
-        )
+    fun rendersWidePlayingLikedStateWithoutControlOverlapAtMdpiMinimumDimensions() {
+        assertWideLayoutInvariants(verifyMetadataContainment = false)
+    }
 
-        val remoteViews = WidgetRenderer.render(
-            context = context,
-            size = WidgetSize.SIZE_4X2,
-            state = state,
-            artwork = WidgetArtworkResult(artwork, palette),
-        )
-
-        val root = inflateAndMeasure(remoteViews, widthDp = 220, heightDp = 110)
-        val inflated = root.getChildAt(0)
-        val card = root.findViewById<View>(R.id.widget_root)
-        val title = root.findViewById<TextView>(R.id.widget_title)
-        val artist = root.findViewById<TextView>(R.id.widget_artist)
-        val fallback = root.findViewById<ImageView>(R.id.widget_artwork_fallback)
-        val playPause = root.findViewById<ImageButton>(R.id.widget_btn_play_pause)
-        val prev = root.findViewById<ImageButton>(R.id.widget_btn_prev)
-        val next = root.findViewById<ImageButton>(R.id.widget_btn_next)
-        val like = root.findViewById<ImageButton>(R.id.widget_btn_like)
-        val artworkFrame = root.findViewById<View>(R.id.widget_artwork_frame)
-        val artworkView = root.findViewById<View>(R.id.widget_artwork)
-        val metadataStack = title.parent as View
-        val rightContainer = like.parent as View
-        val controlsRow = playPause.parent as View
-
-        assertEquals("Show Out With A Very Long Track Name", title.text.toString())
-        assertEquals("Kid Cudi, Skepta, Pop Smoke", artist.text.toString())
-        assertEquals(TextUtils.TruncateAt.END, title.ellipsize)
-        assertEquals(TextUtils.TruncateAt.END, artist.ellipsize)
-        assertEquals(View.GONE, fallback.visibility)
-        assertEquals(View.VISIBLE, like.visibility)
-        assertEquals(context.getString(R.string.player_unlike), like.contentDescription.toString())
-        assertEquals(context.getString(R.string.player_pause), playPause.contentDescription.toString())
-        assertTrue(like.isEnabled)
-        assertTrue(prev.isEnabled)
-        assertTrue(playPause.isEnabled)
-        assertTrue(next.isEnabled)
-        assertNotNull(root.findViewById<ImageView>(R.id.widget_bg).drawable)
-
-        val diagnostics = buildLayoutDiagnostics(
-            widthDp = 220,
-            heightDp = 110,
-            root = root,
-            inflated = inflated,
-            card = card,
-            artworkFrame = artworkFrame,
-            artworkView = artworkView,
-            rightContainer = rightContainer,
-            metadataStack = metadataStack,
-            title = title,
-            artist = artist,
-            controlsRow = controlsRow,
-            prev = prev,
-            playPause = playPause,
-            next = next,
-            like = like,
-        )
-
-        // Verify no vertical clipping or horizontal control/artwork/heart overlap at 220x110dp.
-        assertTrue("Artwork height clipped\n$diagnostics", artworkFrame.height > 0 && bounds(root, artworkFrame).bottom <= root.height)
-        assertTrue("Previous control width collapsed\n$diagnostics", prev.width > 0)
-        assertTrue("Play/Pause control width collapsed\n$diagnostics", playPause.width > 0)
-        assertTrue("Next control width collapsed\n$diagnostics", next.width > 0)
-        assertFalse("Controls overlapped vertically below card\n$diagnostics", bounds(root, playPause).bottom > root.height)
-        assertFalse("Next button overlapped heart button\n$diagnostics", Rect.intersects(bounds(root, next), bounds(root, like)))
+    @Test
+    @Config(qualifiers = "xhdpi")
+    fun rendersWidePlayingLikedStateWithoutOverlapOrMetadataClippingAtXhdpiMinimumDimensions() {
+        assertWideLayoutInvariants(verifyMetadataContainment = true)
     }
 
     @Test
@@ -130,6 +58,7 @@ class WidgetRendererTest {
             source = WidgetPlaybackSource.RESUME,
         )
         val pausedRoot = inflateAndMeasure(
+            context,
             WidgetRenderer.render(
                 context = context,
                 size = WidgetSize.SIZE_4X2,
@@ -150,6 +79,7 @@ class WidgetRendererTest {
         assertFalse(nextBtn.isEnabled)
 
         val emptyRoot = inflateAndMeasure(
+            context,
             WidgetRenderer.render(
                 context = context,
                 size = WidgetSize.SIZE_4X2,
@@ -181,6 +111,7 @@ class WidgetRendererTest {
         )
 
         val root = inflateAndMeasure(
+            context,
             WidgetRenderer.render(
                 context = context,
                 size = WidgetSize.SIZE_2X2,
@@ -191,18 +122,25 @@ class WidgetRendererTest {
             heightDp = 110,
         )
 
+        val card = root.findViewById<View>(R.id.widget_root)
+        val title = root.findViewById<TextView>(R.id.widget_title)
+        val artist = root.findViewById<TextView>(R.id.widget_artist)
         assertEquals(View.VISIBLE, root.findViewById<ImageView>(R.id.widget_artwork).visibility)
         assertEquals(View.GONE, root.findViewById<ImageView>(R.id.widget_bg).visibility)
         assertEquals(View.GONE, root.findViewById<ImageView>(R.id.widget_artwork_fallback).visibility)
         assertEquals(View.VISIBLE, root.findViewById<ImageView>(R.id.widget_scrim).visibility)
-        assertEquals("Very Long Track Title That Should Ellipsize Cleanly", root.findViewById<TextView>(R.id.widget_title).text.toString())
-        assertEquals("Very Long Artist List Name", root.findViewById<TextView>(R.id.widget_artist).text.toString())
+        assertEquals("Very Long Track Title That Should Ellipsize Cleanly", title.text.toString())
+        assertEquals("Very Long Artist List Name", artist.text.toString())
+        assertEquals(1, title.lineCount)
+        assertEquals(1, artist.lineCount)
+        assertEquals(TextUtils.TruncateAt.END, title.ellipsize)
+        assertEquals(TextUtils.TruncateAt.END, artist.ellipsize)
         assertNull(root.findViewById<View>(R.id.widget_btn_prev))
         assertNull(root.findViewById<View>(R.id.widget_btn_play_pause))
         assertNull(root.findViewById<View>(R.id.widget_btn_next))
         assertNull(root.findViewById<View>(R.id.widget_btn_like))
-        assertTrue(root.findViewById<TextView>(R.id.widget_title).height > 0)
-        assertTrue(root.findViewById<TextView>(R.id.widget_artist).bottom <= root.height)
+        assertTrue(title.height > 0)
+        assertTrue(bounds(root, artist).bottom <= bounds(root, card).bottom)
     }
 
     @Test
@@ -217,6 +155,7 @@ class WidgetRendererTest {
         )
 
         val root = inflateAndMeasure(
+            context,
             WidgetRenderer.render(
                 context = context,
                 size = WidgetSize.SIZE_2X2,
@@ -309,6 +248,15 @@ class WidgetRendererTest {
         assertEquals(context.getString(R.string.player_unlike), like.contentDescription.toString())
     }
 
+    private fun assertWideLayoutInvariants(verifyMetadataContainment: Boolean) {
+        assertWideLayoutInvariants(
+            targetContext = context,
+            widthDp = 220,
+            heightDp = 110,
+            verifyMetadataContainment = verifyMetadataContainment,
+        )
+    }
+
     private fun pendingIntent(action: String): PendingIntent = PendingIntent.getBroadcast(
         context,
         action.hashCode(),
@@ -316,84 +264,215 @@ class WidgetRendererTest {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    private fun inflateAndMeasure(remoteViews: android.widget.RemoteViews, widthDp: Int, heightDp: Int): FrameLayout {
-        val density = context.resources.displayMetrics.density
-        val w = (widthDp * density).toInt()
-        val h = (heightDp * density).toInt()
-        val parent = FrameLayout(context)
-        val inflated = remoteViews.apply(context, parent)
-        parent.addView(inflated, FrameLayout.LayoutParams(w, h))
-        parent.measure(
-            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
-        )
-        parent.layout(0, 0, w, h)
-        return parent
-    }
+    companion object {
+        fun assertWideLayoutInvariants(
+            targetContext: Context,
+            widthDp: Int,
+            heightDp: Int,
+            verifyMetadataContainment: Boolean,
+        ) {
+            val artwork = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+            val palette = WidgetPaletteGenerator.fromSwatches(
+                SwatchCandidates(dominant = 0xFF281C3A.toInt(), vibrant = 0xFFD94F3D.toInt()),
+            )
+            val state = WidgetDisplayState(
+                trackId = "1",
+                title = "Show Out With A Very Long Track Name",
+                artist = "Kid Cudi, Skepta, Pop Smoke",
+                artworkUri = "https://example.com/art.jpg",
+                isPlaying = true,
+                isLiked = true,
+                hasPrevious = true,
+                hasNext = true,
+                source = WidgetPlaybackSource.LOCAL,
+            )
 
-    private fun bounds(root: FrameLayout, child: View): Rect {
-        val rect = Rect()
-        child.getDrawingRect(rect)
-        root.offsetDescendantRectToMyCoords(child, rect)
-        return rect
-    }
+            val remoteViews = WidgetRenderer.render(
+                context = targetContext,
+                size = WidgetSize.SIZE_4X2,
+                state = state,
+                artwork = WidgetArtworkResult(artwork, palette),
+            )
 
-    private fun buildLayoutDiagnostics(
-        widthDp: Int,
-        heightDp: Int,
-        root: FrameLayout,
-        inflated: View,
-        card: View,
-        artworkFrame: View,
-        artworkView: View,
-        rightContainer: View,
-        metadataStack: View,
-        title: TextView,
-        artist: TextView,
-        controlsRow: View,
-        prev: View,
-        playPause: View,
-        next: View,
-        like: View,
-    ): String {
-        val dm = context.resources.displayMetrics
-        val reqW = (widthDp * dm.density).toInt()
-        val reqH = (heightDp * dm.density).toInt()
+            val root = inflateAndMeasure(targetContext, remoteViews, widthDp, heightDp)
+            val inflated = root.getChildAt(0)
+            val card = root.findViewById<View>(R.id.widget_root)
+            val title = root.findViewById<TextView>(R.id.widget_title)
+            val artist = root.findViewById<TextView>(R.id.widget_artist)
+            val fallback = root.findViewById<ImageView>(R.id.widget_artwork_fallback)
+            val playPause = root.findViewById<ImageButton>(R.id.widget_btn_play_pause)
+            val prev = root.findViewById<ImageButton>(R.id.widget_btn_prev)
+            val next = root.findViewById<ImageButton>(R.id.widget_btn_next)
+            val like = root.findViewById<ImageButton>(R.id.widget_btn_like)
+            val artworkFrame = root.findViewById<View>(R.id.widget_artwork_frame)
+            val artworkView = root.findViewById<View>(R.id.widget_artwork)
+            val metadataStack = root.findViewById<View>(R.id.widget_metadata_stack)
+            val metadataText = root.findViewById<View>(R.id.widget_metadata_text)
+            val rightContainer = like.parent as View
+            val controlsRow = root.findViewById<View>(R.id.widget_controls_row)
 
-        fun View.lpSummary(): String {
-            val lp = layoutParams ?: return "lp=null"
-            val margin = (lp as? ViewGroup.MarginLayoutParams)?.let {
-                "m=[${it.leftMargin},${it.topMargin},${it.rightMargin},${it.bottomMargin}]"
-            } ?: ""
-            val frameG = (lp as? FrameLayout.LayoutParams)?.let { "fg=${it.gravity}" } ?: ""
-            val linearInfo = (lp as? LinearLayout.LayoutParams)?.let { "lg=${it.gravity},w=${it.weight}" } ?: ""
-            return "lp=${lp.width}x${lp.height} ${listOf(margin, frameG, linearInfo).filter { it.isNotEmpty() }.joinToString(" ")}"
+            assertEquals("Show Out With A Very Long Track Name", title.text.toString())
+            assertEquals("Kid Cudi, Skepta, Pop Smoke", artist.text.toString())
+            assertEquals(1, title.lineCount)
+            assertEquals(1, artist.lineCount)
+            assertEquals(TextUtils.TruncateAt.END, title.ellipsize)
+            assertEquals(TextUtils.TruncateAt.END, artist.ellipsize)
+            assertEquals(View.GONE, fallback.visibility)
+            assertEquals(View.VISIBLE, like.visibility)
+            assertEquals(targetContext.getString(R.string.player_unlike), like.contentDescription.toString())
+            assertEquals(targetContext.getString(R.string.player_pause), playPause.contentDescription.toString())
+            assertTrue(like.isEnabled)
+            assertTrue(prev.isEnabled)
+            assertTrue(playPause.isEnabled)
+            assertTrue(next.isEnabled)
+            assertNotNull(root.findViewById<ImageView>(R.id.widget_bg).drawable)
+
+            val diag = buildLayoutDiagnostics(
+                targetContext = targetContext,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                root = root,
+                inflated = inflated,
+                card = card,
+                artworkFrame = artworkFrame,
+                artworkView = artworkView,
+                rightContainer = rightContainer,
+                metadataStack = metadataStack,
+                metadataText = metadataText,
+                title = title,
+                artist = artist,
+                controlsRow = controlsRow,
+                prev = prev,
+                playPause = playPause,
+                next = next,
+                like = like,
+            )
+
+            val cardBounds = bounds(root, card)
+            val artworkBounds = bounds(root, artworkFrame)
+            val controlsBounds = bounds(root, controlsRow)
+            val metadataTextBounds = bounds(root, metadataText)
+            val titleBounds = bounds(root, title)
+            val artistBounds = bounds(root, artist)
+            val prevBounds = bounds(root, prev)
+            val playPauseBounds = bounds(root, playPause)
+            val nextBounds = bounds(root, next)
+            val likeBounds = bounds(root, like)
+            val visibleTitleBounds = Rect(
+                titleBounds.left + title.paddingLeft,
+                titleBounds.top + title.paddingTop,
+                titleBounds.right - title.paddingRight,
+                titleBounds.bottom - title.paddingBottom,
+            )
+
+            // Artwork and controls container checks.
+            assertTrue("Artwork height collapsed or clipped\n$diag", artworkFrame.height > 0 && cardBounds.contains(artworkBounds))
+            assertTrue("Previous control width collapsed\n$diag", prev.width > 0)
+            assertTrue("Play/Pause control width collapsed\n$diag", playPause.width > 0)
+            assertTrue("Next control width collapsed\n$diag", next.width > 0)
+            assertTrue("Controls row shorter than child buttons\n$diag", controlsBounds.height() >= playPauseBounds.height())
+            assertTrue("Previous control outside controls row\n$diag", controlsBounds.contains(prevBounds))
+            assertTrue("Play/Pause control outside controls row\n$diag", controlsBounds.contains(playPauseBounds))
+            assertTrue("Next control outside controls row\n$diag", controlsBounds.contains(nextBounds))
+            assertTrue("Controls outside card bounds\n$diag", cardBounds.contains(controlsBounds))
+            assertFalse("Controls overlapped vertically below card\n$diag", playPauseBounds.bottom > root.height)
+
+            // Heart non-overlap with playback controls and visible title text.
+            assertFalse("Controls overlapped heart button\n$diag", Rect.intersects(controlsBounds, likeBounds))
+            assertFalse("Next button overlapped heart button\n$diag", Rect.intersects(nextBounds, likeBounds))
+            assertFalse("Visible title text overlapped heart button\n$diag", Rect.intersects(visibleTitleBounds, likeBounds))
+
+            // Metadata separation and container containment.
+            assertFalse("Title and artist overlapped\n$diag", Rect.intersects(titleBounds, artistBounds))
+            assertFalse("Metadata container overlapped controls row\n$diag", Rect.intersects(metadataTextBounds, controlsBounds))
+            if (verifyMetadataContainment) {
+                assertTrue("Title outside metadata container\n$diag", metadataTextBounds.contains(titleBounds))
+                assertTrue("Artist outside metadata container\n$diag", metadataTextBounds.contains(artistBounds))
+            }
         }
 
-        fun View.padSummary(): String = "pad=[$paddingLeft,$paddingTop,$paddingRight,$paddingBottom]"
-        fun View.measSummary(): String = "meas=${measuredWidth}x$measuredHeight actual=${width}x$height"
-        fun View.relParent(): String = "parentRel=[$left,$top,$right,$bottom]"
-        fun View.rootInfo(name: String): String =
-            "$name: rootBounds=${bounds(root, this)} ${relParent()} ${measSummary()} ${padSummary()} ${lpSummary()}"
+        fun inflateAndMeasure(targetContext: Context, remoteViews: android.widget.RemoteViews, widthDp: Int, heightDp: Int): FrameLayout {
+            val density = targetContext.resources.displayMetrics.density
+            val w = (widthDp * density).toInt()
+            val h = (heightDp * density).toInt()
+            val parent = FrameLayout(targetContext)
+            val inflated = remoteViews.apply(targetContext, parent)
+            parent.addView(inflated, FrameLayout.LayoutParams(w, h))
+            parent.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            parent.layout(0, 0, w, h)
+            return parent
+        }
 
-        return buildString {
-            appendLine("=== Widget Layout Diagnostics ===")
-            appendLine("sdk=${Build.VERSION.SDK_INT} density=${dm.density} scaledDensity=${dm.scaledDensity}")
-            appendLine("requestedDp=${widthDp}x${heightDp}dp requestedPx=${reqW}x${reqH}px")
-            appendLine("root: ${root.measSummary()} ${root.padSummary()}")
-            appendLine(inflated.rootInfo("inflated"))
-            appendLine(card.rootInfo("card"))
-            appendLine(artworkFrame.rootInfo("artworkFrame"))
-            appendLine(artworkView.rootInfo("artworkView"))
-            appendLine(rightContainer.rootInfo("rightContainer"))
-            appendLine(metadataStack.rootInfo("metadataStack"))
-            appendLine("${title.rootInfo("title")} lines=${title.lineCount}")
-            appendLine("${artist.rootInfo("artist")} lines=${artist.lineCount}")
-            appendLine(controlsRow.rootInfo("controlsRow"))
-            appendLine(prev.rootInfo("prev"))
-            appendLine(playPause.rootInfo("playPause"))
-            appendLine(next.rootInfo("next"))
-            appendLine(like.rootInfo("like"))
+        fun bounds(root: FrameLayout, child: View): Rect {
+            val rect = Rect()
+            child.getDrawingRect(rect)
+            root.offsetDescendantRectToMyCoords(child, rect)
+            return rect
+        }
+
+        private fun buildLayoutDiagnostics(
+            targetContext: Context,
+            widthDp: Int,
+            heightDp: Int,
+            root: FrameLayout,
+            inflated: View,
+            card: View,
+            artworkFrame: View,
+            artworkView: View,
+            rightContainer: View,
+            metadataStack: View,
+            metadataText: View,
+            title: TextView,
+            artist: TextView,
+            controlsRow: View,
+            prev: View,
+            playPause: View,
+            next: View,
+            like: View,
+        ): String {
+            val dm = targetContext.resources.displayMetrics
+            val reqW = (widthDp * dm.density).toInt()
+            val reqH = (heightDp * dm.density).toInt()
+
+            fun View.lpSummary(): String {
+                val lp = layoutParams ?: return "lp=null"
+                val margin = (lp as? ViewGroup.MarginLayoutParams)?.let {
+                    "m=[${it.leftMargin},${it.topMargin},${it.rightMargin},${it.bottomMargin}]"
+                } ?: ""
+                val frameG = (lp as? FrameLayout.LayoutParams)?.let { "fg=${it.gravity}" } ?: ""
+                val linearInfo = (lp as? LinearLayout.LayoutParams)?.let { "lg=${it.gravity},w=${it.weight}" } ?: ""
+                return "lp=${lp.width}x${lp.height} ${listOf(margin, frameG, linearInfo).filter { it.isNotEmpty() }.joinToString(" ")}"
+            }
+
+            fun View.padSummary(): String = "pad=[$paddingLeft,$paddingTop,$paddingRight,$paddingBottom]"
+            fun View.measSummary(): String = "meas=${measuredWidth}x$measuredHeight actual=${width}x$height"
+            fun View.relParent(): String = "parentRel=[$left,$top,$right,$bottom]"
+            fun View.rootInfo(name: String): String =
+                "$name: rootBounds=${bounds(root, this)} ${relParent()} ${measSummary()} ${padSummary()} ${lpSummary()}"
+
+            return buildString {
+                appendLine("=== Widget Layout Diagnostics ===")
+                appendLine("sdk=${Build.VERSION.SDK_INT} density=${dm.density} scaledDensity=${dm.scaledDensity} fontScale=${targetContext.resources.configuration.fontScale}")
+                appendLine("requestedDp=${widthDp}x${heightDp}dp requestedPx=${reqW}x${reqH}px")
+                appendLine("root: ${root.measSummary()} ${root.padSummary()}")
+                appendLine(inflated.rootInfo("inflated"))
+                appendLine(card.rootInfo("card"))
+                appendLine(artworkFrame.rootInfo("artworkFrame"))
+                appendLine(artworkView.rootInfo("artworkView"))
+                appendLine(rightContainer.rootInfo("rightContainer"))
+                appendLine(metadataStack.rootInfo("metadataStack"))
+                appendLine(metadataText.rootInfo("metadataText"))
+                appendLine("${title.rootInfo("title")} lines=${title.lineCount}")
+                appendLine("${artist.rootInfo("artist")} lines=${artist.lineCount}")
+                appendLine(controlsRow.rootInfo("controlsRow"))
+                appendLine(prev.rootInfo("prev"))
+                appendLine(playPause.rootInfo("playPause"))
+                appendLine(next.rootInfo("next"))
+                appendLine(like.rootInfo("like"))
+            }
         }
     }
 }

@@ -59,47 +59,57 @@
                 android:paddingStart="10dp">
 
                 <LinearLayout
+                    android:id="@+id/widget_metadata_stack"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
+                    android:layout_height="match_parent"
                     android:gravity="center_horizontal"
                     android:orientation="vertical">
 
-                    <TextView
-                        android:id="@+id/widget_title"
+                    <LinearLayout
+                        android:id="@+id/widget_metadata_text"
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:gravity="center_horizontal"
-                        android:includeFontPadding="false"
-                        android:paddingStart="32dp"
-                        android:paddingEnd="32dp"
-                        android:singleLine="true"
-                        android:text="@string/widget_nothing_playing"
-                        android:textAlignment="center"
-                        android:textColor="#FFFFFFFF"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
+                        android:layout_height="0dp"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:orientation="vertical">
 
-                    <TextView
-                        android:id="@+id/widget_artist"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:ellipsize="end"
-                        android:gravity="center_horizontal"
-                        android:includeFontPadding="false"
-                        android:paddingStart="16dp"
-                        android:paddingEnd="16dp"
-                        android:singleLine="true"
-                        android:text="@string/widget_tap_to_open"
-                        android:textAlignment="center"
-                        android:textColor="#B8FFFFFF"
-                        android:textSize="12sp" />
+                        <TextView
+                            android:id="@+id/widget_title"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="end"
+                            android:gravity="center_horizontal"
+                            android:includeFontPadding="false"
+                            android:paddingStart="36dp"
+                            android:paddingEnd="36dp"
+                            android:singleLine="true"
+                            android:text="@string/widget_nothing_playing"
+                            android:textAlignment="center"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/widget_artist"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:ellipsize="end"
+                            android:gravity="center_horizontal"
+                            android:includeFontPadding="false"
+                            android:paddingStart="16dp"
+                            android:paddingEnd="16dp"
+                            android:singleLine="true"
+                            android:text="@string/widget_tap_to_open"
+                            android:textAlignment="center"
+                            android:textColor="#B8FFFFFF"
+                            android:textSize="12sp" />
+                    </LinearLayout>
 
                     <LinearLayout
+                        android:id="@+id/widget_controls_row"
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                        android:layout_height="40dp"
                         android:layout_marginTop="4dp"
                         android:gravity="center"
                         android:layoutDirection="ltr"
@@ -109,33 +119,33 @@
                         <ImageButton
                             android:id="@+id/widget_btn_prev"
                             android:layout_width="0dp"
-                            android:layout_height="36dp"
+                            android:layout_height="40dp"
                             android:layout_weight="1"
                             android:background="@drawable/widget_control_ripple"
                             android:contentDescription="@string/player_previous"
-                            android:padding="7dp"
+                            android:padding="9dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/widget_ic_previous" />
 
                         <ImageButton
                             android:id="@+id/widget_btn_play_pause"
                             android:layout_width="0dp"
-                            android:layout_height="36dp"
+                            android:layout_height="40dp"
                             android:layout_weight="1"
                             android:background="@drawable/widget_control_ripple"
                             android:contentDescription="@string/action_play"
-                            android:padding="6dp"
+                            android:padding="8dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/widget_ic_play" />
 
                         <ImageButton
                             android:id="@+id/widget_btn_next"
                             android:layout_width="0dp"
-                            android:layout_height="36dp"
+                            android:layout_height="40dp"
                             android:layout_weight="1"
                             android:background="@drawable/widget_control_ripple"
                             android:contentDescription="@string/player_next"
-                            android:padding="7dp"
+                            android:padding="9dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/widget_ic_next" />
                     </LinearLayout>
@@ -143,12 +153,12 @@
 
                 <ImageButton
                     android:id="@+id/widget_btn_like"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
                     android:layout_gravity="top|end"
                     android:background="@drawable/widget_control_ripple"
                     android:contentDescription="@string/player_like"
-                    android:padding="6dp"
+                    android:padding="8dp"
                     android:scaleType="fitCenter"
                     android:src="@drawable/widget_ic_heart_outline"
                     android:visibility="gone" />
