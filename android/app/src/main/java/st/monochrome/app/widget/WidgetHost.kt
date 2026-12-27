@@ -1,0 +1,208 @@
+package st.monochrome.app.widget
+
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
+import android.widget.RemoteViews
+
+/**
+ * Application-scoped coordinator between [WidgetPlaybackObserver] and Android's [AppWidgetManager]
+ * across both 4x2 (wide) and 2x2 (compact) Now Playing widget providers.
+ *
+ * Independent of MainActivity and MainViewModel.
+ */
+class WidgetHost internal constructor(
+    private val context: Context,
+    private val observer: WidgetPlaybackObserver,
+    private val wideComponent: ComponentName = ComponentName(context, NowPlayingWideWidgetProvider::class.java),
+    private val compactComponent: ComponentName = ComponentName(context, NowPlayingCompactWidgetProvider::class.java),
+    private val widgetIdsLookup: (ComponentName) -> IntArray = { component ->
+        AppWidgetManager.getInstance(context)?.getAppWidgetIds(component) ?: IntArray(0)
+    },
+    private val widgetUpdater: (Int, RemoteViews) -> Unit = { widgetId, views ->
+        AppWidgetManager.getInstance(context)?.updateAppWidget(widgetId, views)
+    },
+    private val remoteViewsRenderer: (WidgetSize, WidgetDisplayState, WidgetArtworkResult) -> RemoteViews = { size, state, artwork ->
+        WidgetRenderer.render(context, size, state, artwork, actions = null)
+    },
+) {
+    constructor(context: Context, observer: WidgetPlaybackObserver) : this(
+        context = context.applicationContext,
+        observer = observer,
+        wideComponent = ComponentName(context.applicationContext, NowPlayingWideWidgetProvider::class.java),
+        compactComponent = ComponentName(context.applicationContext, NowPlayingCompactWidgetProvider::class.java),
+    )
+
+    private val stateLock = Any()
+    private val deliveryLock = Any()
+    private var sinkRegistered = false
+    private var latestAuthoritativeSeq = 0L
+    private var latestAuthoritativeRender: WidgetRenderedState? = null
+    private var latestDeliveredSeq = -1L
+    private val latestDeliveredIds = HashSet<Int>()
+
+    /**
+     * Reconciles widget presence across both provider components and toggles [WidgetPlaybackObserver]
+     * activation accordingly. Safe to call repeatedly during startup and provider callbacks.
+     */
+    fun reconcilePresence(
+        excludedIds: Set<Int> = emptySet(),
+        disabledComponent: ComponentName? = null,
+    ): Boolean {
+        ensureRenderSink()
+        val wideIds = installedIds(wideComponent, excludedIds, disabledComponent)
+        val compactIds = installedIds(compactComponent, excludedIds, disabledComponent)
+        val anyPresent = wideIds.isNotEmpty() || compactIds.isNotEmpty()
+
+        observer.setWidgetsPresent(anyPresent)
+        if (!anyPresent) {
+            synchronized(stateLock) {
+                ++latestAuthoritativeSeq
+                latestAuthoritativeRender = null
+                latestDeliveredSeq = -1L
+                latestDeliveredIds.clear()
+            }
+        }
+        return anyPresent
+    }
+
+    fun onEnabled() {
+        reconcilePresence()
+    }
+
+    fun onDeleted(deletedWidgetIds: IntArray) {
+        reconcilePresence(excludedIds = deletedWidgetIds.toSet())
+    }
+
+    fun onDisabled(component: ComponentName) {
+        reconcilePresence(disabledComponent = component)
+    }
+
+    fun onUpdate(size: WidgetSize, appWidgetIds: IntArray) {
+        if (appWidgetIds.isEmpty()) {
+            reconcilePresence()
+            return
+        }
+        val seqBefore = synchronized(stateLock) { latestAuthoritativeSeq }
+        reconcilePresence()
+        val (seq, authoritative, alreadyDelivered) = synchronized(stateLock) {
+            val current = observer.renderedState.value ?: latestAuthoritativeRender
+            val seqNow = latestAuthoritativeSeq
+            val sameBatch = seqNow > seqBefore && latestDeliveredSeq == seqNow && appWidgetIds.all { it in latestDeliveredIds }
+            Triple(seqNow, current, sameBatch)
+        }
+        if (alreadyDelivered) return
+        val toRender = authoritative ?: PLACEHOLDER_RENDER
+        pushUpdatesForSize(
+            size = size,
+            appWidgetIds = appWidgetIds,
+            rendered = toRender,
+            expectedSeq = seq,
+            isPlaceholder = authoritative == null,
+        )
+    }
+
+    fun onOptionsChanged(size: WidgetSize, appWidgetId: Int) {
+        onUpdate(size, intArrayOf(appWidgetId))
+    }
+
+    fun onRestored(size: WidgetSize, newWidgetIds: IntArray) {
+        onUpdate(size, newWidgetIds)
+    }
+
+    internal fun onRenderedState(rendered: WidgetRenderedState) {
+        val seq = synchronized(stateLock) {
+            latestAuthoritativeRender = rendered
+            ++latestAuthoritativeSeq
+        }
+        val wideIds = installedIds(wideComponent, emptySet(), null)
+        val compactIds = installedIds(compactComponent, emptySet(), null)
+        if (wideIds.isNotEmpty()) {
+            pushUpdatesForSize(WidgetSize.SIZE_4X2, wideIds, rendered, seq, isPlaceholder = false)
+        }
+        if (compactIds.isNotEmpty()) {
+            pushUpdatesForSize(WidgetSize.SIZE_2X2, compactIds, rendered, seq, isPlaceholder = false)
+        }
+    }
+
+    private fun ensureRenderSink() {
+        val shouldRegister = synchronized(stateLock) {
+            if (sinkRegistered) {
+                false
+            } else {
+                sinkRegistered = true
+                true
+            }
+        }
+        if (shouldRegister) {
+            observer.setRenderSink(::onRenderedState)
+        }
+    }
+
+    private fun installedIds(
+        component: ComponentName,
+        excludedIds: Set<Int>,
+        disabledComponent: ComponentName?,
+    ): IntArray {
+        if (disabledComponent != null && disabledComponent == component) return IntArray(0)
+        val raw = runCatching { widgetIdsLookup(component) }.getOrDefault(IntArray(0))
+        if (excludedIds.isEmpty() || raw.isEmpty()) return raw
+        return raw.filterNot { it in excludedIds }.toIntArray()
+    }
+
+    private fun pushUpdatesForSize(
+        size: WidgetSize,
+        appWidgetIds: IntArray,
+        rendered: WidgetRenderedState,
+        expectedSeq: Long,
+        isPlaceholder: Boolean,
+    ) {
+        if (appWidgetIds.isEmpty()) return
+        val shouldSkip = synchronized(stateLock) {
+            if (isPlaceholder) {
+                latestAuthoritativeSeq != expectedSeq || latestAuthoritativeRender != null || observer.renderedState.value != null
+            } else {
+                latestAuthoritativeSeq > expectedSeq
+            }
+        }
+        if (shouldSkip) return
+
+        val views = runCatching {
+            remoteViewsRenderer(size, rendered.displayState, rendered.artwork)
+        }.getOrNull() ?: return
+
+        synchronized(deliveryLock) {
+            for (widgetId in appWidgetIds) {
+                if (widgetId == AppWidgetManager.INVALID_APPWIDGET_ID) continue
+                val superseded = synchronized(stateLock) {
+                    if (isPlaceholder) {
+                        latestAuthoritativeSeq != expectedSeq || latestAuthoritativeRender != null || observer.renderedState.value != null
+                    } else {
+                        latestAuthoritativeSeq > expectedSeq
+                    }
+                }
+                if (superseded) return
+                // Isolate launcher/Binder failures per widget instance so remaining widgets still update.
+                val updated = runCatching { widgetUpdater(widgetId, views) }.isSuccess
+                if (updated && !isPlaceholder) {
+                    synchronized(stateLock) {
+                        if (latestAuthoritativeSeq == expectedSeq) {
+                            if (latestDeliveredSeq != expectedSeq) {
+                                latestDeliveredIds.clear()
+                                latestDeliveredSeq = expectedSeq
+                            }
+                            latestDeliveredIds.add(widgetId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private companion object {
+        val PLACEHOLDER_RENDER = WidgetRenderedState(
+            displayState = WidgetDisplayState.EMPTY,
+            artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+        )
+    }
+}

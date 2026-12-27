@@ -49,6 +49,7 @@ import st.monochrome.app.data.createCore
 import st.monochrome.app.playback.DeviceConnect
 import st.monochrome.app.playback.PartyMode
 import st.monochrome.app.playback.DownloadService
+import st.monochrome.app.widget.WidgetHost
 import st.monochrome.app.widget.WidgetPlaybackObserver
 
 class AppContainer(private val context: Context) {
@@ -106,8 +107,12 @@ class AppContainer(private val context: Context) {
     val updater = Updater(context, http)
 
     val widgetObserver = WidgetPlaybackObserver(context, connect, party, library, bridge.customCovers, scope)
+    val widgetHost = WidgetHost(context, widgetObserver)
 
     init {
+        scope.launch {
+            widgetHost.reconcilePresence()
+        }
         scope.launch {
             downloads.state.map { it.pending > 0 }.distinctUntilChanged().collect { if (it) DownloadService.start(context) }
         }

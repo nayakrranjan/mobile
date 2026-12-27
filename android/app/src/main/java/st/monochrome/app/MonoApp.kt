@@ -19,6 +19,9 @@ class MonoApp : Application(), SingletonImageLoader.Factory {
     lateinit var container: AppContainer
         private set
 
+    internal val containerOrNull: AppContainer?
+        get() = if (::container.isInitialized) container else null
+
     override fun onCreate() {
         super.onCreate()
         AppText.init(this)
