@@ -1,7 +1,9 @@
 package st.monochrome.app.widget
 
 import android.app.Application
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.text.TextUtils
@@ -203,6 +205,88 @@ class WidgetRendererTest {
         assertEquals("Offline Song", root.findViewById<TextView>(R.id.widget_title).text.toString())
         assertEquals(context.getString(R.string.common_unknown_artist), root.findViewById<TextView>(R.id.widget_artist).text.toString())
     }
+
+    @Test
+    fun activeControlsAttachPendingIntentsAndReapplyClearsStaleHandlers() {
+        val actions = WidgetActionPendingIntents(
+            openPlayer = pendingIntent("open"),
+            togglePlayPause = pendingIntent("toggle"),
+            previous = pendingIntent("prev"),
+            next = pendingIntent("next"),
+            toggleLike = pendingIntent("like"),
+        )
+        val activeState = WidgetDisplayState(
+            trackId = "10",
+            title = "Active Track",
+            artist = "Artist",
+            isPlaying = true,
+            isLiked = false,
+            hasPrevious = true,
+            hasNext = false,
+            source = WidgetPlaybackSource.LOCAL,
+        )
+
+        val parent = FrameLayout(context)
+        val activeViews = WidgetRenderer.render(
+            context = context,
+            size = WidgetSize.SIZE_4X2,
+            state = activeState,
+            artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+            actions = actions,
+        )
+        val inflated = activeViews.apply(context, parent)
+        parent.addView(inflated)
+
+        val prev = parent.findViewById<ImageButton>(R.id.widget_btn_prev)
+        val playPause = parent.findViewById<ImageButton>(R.id.widget_btn_play_pause)
+        val next = parent.findViewById<ImageButton>(R.id.widget_btn_next)
+        val like = parent.findViewById<ImageButton>(R.id.widget_btn_like)
+
+        assertTrue(prev.hasOnClickListeners())
+        assertTrue(playPause.hasOnClickListeners())
+        assertFalse("Disabled next button must not have click listener", next.hasOnClickListeners())
+        assertTrue(like.hasOnClickListeners())
+
+        // Reapply inactive state onto the same inflated view hierarchy and verify stale handlers are cleared.
+        val emptyViews = WidgetRenderer.render(
+            context = context,
+            size = WidgetSize.SIZE_4X2,
+            state = WidgetDisplayState.EMPTY,
+            artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+            actions = actions,
+        )
+        emptyViews.reapply(context, inflated)
+
+        assertFalse("Stale prev click handler was not cleared", prev.hasOnClickListeners())
+        assertFalse("Stale play/pause click handler was not cleared", playPause.hasOnClickListeners())
+        assertFalse("Stale next click handler was not cleared", next.hasOnClickListeners())
+        assertFalse("Stale like click handler was not cleared", like.hasOnClickListeners())
+        assertEquals(View.GONE, like.visibility)
+
+        // Reapply active state again and verify handlers are restored.
+        val restoredViews = WidgetRenderer.render(
+            context = context,
+            size = WidgetSize.SIZE_4X2,
+            state = activeState.copy(hasNext = true, isLiked = true),
+            artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+            actions = actions,
+        )
+        restoredViews.reapply(context, inflated)
+
+        assertTrue(prev.hasOnClickListeners())
+        assertTrue(playPause.hasOnClickListeners())
+        assertTrue(next.hasOnClickListeners())
+        assertTrue(like.hasOnClickListeners())
+        assertEquals(View.VISIBLE, like.visibility)
+        assertEquals(context.getString(R.string.player_unlike), like.contentDescription.toString())
+    }
+
+    private fun pendingIntent(action: String): PendingIntent = PendingIntent.getBroadcast(
+        context,
+        action.hashCode(),
+        Intent(action).setPackage(context.packageName),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
 
     private fun inflateAndMeasure(remoteViews: android.widget.RemoteViews, widthDp: Int, heightDp: Int): FrameLayout {
         val density = context.resources.displayMetrics.density

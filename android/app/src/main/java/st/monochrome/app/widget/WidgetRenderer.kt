@@ -229,14 +229,16 @@ object WidgetRenderer {
             views.setInt(R.id.widget_btn_like, "setColorFilter", spec.likeTintArgb)
             views.setContentDescription(R.id.widget_btn_like, spec.likeContentDesc)
             views.setBoolean(R.id.widget_btn_like, "setEnabled", true)
-            actions?.toggleLike?.let { views.setOnClickPendingIntent(R.id.widget_btn_like, it) }
+            views.setOnClickPendingIntent(R.id.widget_btn_like, actions?.toggleLike)
         } else {
             views.setViewVisibility(R.id.widget_btn_like, View.GONE)
             views.setBoolean(R.id.widget_btn_like, "setEnabled", false)
+            views.setOnClickPendingIntent(R.id.widget_btn_like, null)
         }
 
         views.setInt(R.id.widget_btn_prev, "setColorFilter", spec.prevTintArgb)
         views.setBoolean(R.id.widget_btn_prev, "setEnabled", spec.prevEnabled)
+        views.setOnClickPendingIntent(R.id.widget_btn_prev, if (spec.prevEnabled) actions?.previous else null)
 
         views.setImageViewResource(
             R.id.widget_btn_play_pause,
@@ -245,13 +247,11 @@ object WidgetRenderer {
         views.setContentDescription(R.id.widget_btn_play_pause, spec.playPauseContentDesc)
         views.setInt(R.id.widget_btn_play_pause, "setColorFilter", spec.playPauseTintArgb)
         views.setBoolean(R.id.widget_btn_play_pause, "setEnabled", spec.isActive)
+        views.setOnClickPendingIntent(R.id.widget_btn_play_pause, if (spec.isActive) actions?.togglePlayPause else null)
 
         views.setInt(R.id.widget_btn_next, "setColorFilter", spec.nextTintArgb)
         views.setBoolean(R.id.widget_btn_next, "setEnabled", spec.nextEnabled)
-
-        actions?.previous?.let { views.setOnClickPendingIntent(R.id.widget_btn_prev, it) }
-        actions?.togglePlayPause?.let { views.setOnClickPendingIntent(R.id.widget_btn_play_pause, it) }
-        actions?.next?.let { views.setOnClickPendingIntent(R.id.widget_btn_next, it) }
+        views.setOnClickPendingIntent(R.id.widget_btn_next, if (spec.nextEnabled) actions?.next else null)
     }
 
     private fun renderCompact(
