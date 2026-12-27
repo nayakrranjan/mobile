@@ -119,4 +119,5 @@ dependencies {
     implementation(libs.webkit)
     implementation(libs.androidx.browser)
     implementation(libs.jna) { artifact { type = "aar" } }
+    testImplementation(libs.junit)
 }
