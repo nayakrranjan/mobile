@@ -1,0 +1,185 @@
+name: Android Widget Emulator Validation
+
+on:
+  push:
+    branches:
+      - feature/android-now-playing-widget
+    paths:
+      - '.github/workflows/android-widget-emulator.yml'
+      - '.github/scripts/widget_emulator_validate.py'
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "Source Android Widget CI run ID for Phase 4A app-debug-apk"
+        required: false
+        default: "52125229706"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: android-widget-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NDK_VERSION: 30.0.16248370
+      EXPECTED_RUN_ID: "52125229706"
+      EXPECTED_ARTIFACT_ID: "17982906380"
+      EXPECTED_PHASE4A_COMMIT: "1f430aeef74bbe8c3f2f6f7c4a6a604dc9921463"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check KVM and runner host diagnostics
+        run: |
+          mkdir -p /tmp/emulator-diagnostics
+          {
+            echo "Runner OS: $(uname -a)"
+            echo "Repository: ${{ github.repository }}"
+            echo "Commit: ${{ github.sha }}"
+            echo "--- KVM ---"
+            ls -la /dev/kvm || echo "/dev/kvm not present"
+          } | tee /tmp/emulator-diagnostics/host-kvm.txt
+
+      - name: Retrieve validated Phase 4A APK or fallback build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID="${{ github.event.inputs.ci_run_id }}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$EXPECTED_RUN_ID"
+          fi
+          mkdir -p /tmp/apk-stage
+          NEED_FALLBACK=false
+
+          if ! git diff --quiet "$EXPECTED_PHASE4A_COMMIT" HEAD -- android/ core/; then
+            echo "android/ or core/ changed since $EXPECTED_PHASE4A_COMMIT; building APK from HEAD"
+            NEED_FALLBACK=true
+          else
+            echo "Validating workflow run $RUN_ID for commit $EXPECTED_PHASE4A_COMMIT..."
+            RUN_JSON="$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}")"
+            export RUN_JSON RUN_ID
+            python3 - <<'PY'
+          import json, os, sys
+          run = json.loads(os.environ["RUN_JSON"])
+          expected_sha = os.environ["EXPECTED_PHASE4A_COMMIT"]
+          print("Run status:", run["status"], "conclusion:", run["conclusion"], "head_sha:", run["head_sha"])
+          if run["status"] != "completed" or run["conclusion"] != "success":
+              sys.exit("Source CI run did not succeed")
+          if os.environ["RUN_ID"] == os.environ["EXPECTED_RUN_ID"] and run["head_sha"] != expected_sha:
+              sys.exit(f"Unexpected head_sha {run['head_sha']} != {expected_sha}")
+          PY
+
+            ARTS_JSON="$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/artifacts")"
+            export ARTS_JSON
+            export RUN_ID
+            python3 - <<'PY'
+          import json, os, sys
+          arts = json.loads(os.environ["ARTS_JSON"]).get("artifacts", [])
+          match = [a for a in arts if a["name"] == "app-debug-apk" and not a["expired"]]
+          if not match:
+              sys.exit("app-debug-apk artifact unavailable or expired")
+          art = match[0]
+          print("Artifact:", art["id"], art["name"], "size=", art["size_in_bytes"])
+          if os.environ["RUN_ID"] == os.environ["EXPECTED_RUN_ID"] and str(art["id"]) != os.environ["EXPECTED_ARTIFACT_ID"]:
+              sys.exit(f"Unexpected artifact ID {art['id']} != {os.environ['EXPECTED_ARTIFACT_ID']}")
+          PY
+
+            if gh run download "$RUN_ID" -R "${{ github.repository }}" -n app-debug-apk -D /tmp/apk-stage; then
+              APK_FILE="$(find /tmp/apk-stage -name '*.apk' | head -n 1)"
+              if [ -z "$APK_FILE" ]; then
+                echo "Downloaded artifact contained no APK; falling back to build"
+                NEED_FALLBACK=true
+              else
+                echo "APK_PATH=$APK_FILE" >> "$GITHUB_ENV"
+                echo "APK_SOURCE=artifact:${RUN_ID}/app-debug-apk" >> "$GITHUB_ENV"
+              fi
+            else
+              echo "gh run download failed; falling back to build"
+              NEED_FALLBACK=true
+            fi
+          fi
+
+          echo "NEED_FALLBACK=$NEED_FALLBACK" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        if: env.NEED_FALLBACK == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.NEED_FALLBACK == 'true'
+
+      - name: Install NDK (fallback build only)
+        if: env.NEED_FALLBACK == 'true'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@master
+        if: env.NEED_FALLBACK == 'true'
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        if: env.NEED_FALLBACK == 'true'
+        with:
+          workspaces: core
+
+      - uses: taiki-e/install-action@v2
+        if: env.NEED_FALLBACK == 'true'
+        with:
+          tool: cargo-ndk
+
+      - name: Fallback assembleDebug build
+        if: env.NEED_FALLBACK == 'true'
+        working-directory: android
+        run: |
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          APK_FILE="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
+          echo "APK_PATH=$(pwd)/$APK_FILE" >> "$GITHUB_ENV"
+          echo "APK_SOURCE=fallback-build:${{ github.sha }}" >> "$GITHUB_ENV"
+
+      - name: Inspect APK ABIs, signature, and checksum
+        run: |
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          {
+            echo "APK_SOURCE=$APK_SOURCE"
+            echo "APK_PATH=$APK_PATH"
+            echo "--- SHA256 ---"
+            sha256sum "$APK_PATH"
+            echo "--- Native Libraries ---"
+            unzip -l "$APK_PATH" | grep '\.so$' || true
+            echo "--- Badging ---"
+            "$BUILD_TOOLS/aapt2" dump badging "$APK_PATH" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|native-code:|application-label:)" || true
+            echo "--- Signature ---"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK_PATH"
+          } | tee /tmp/emulator-diagnostics/apk-diagnostics.txt
+
+      - name: Boot API 34 x86_64 emulator and run widget validation
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: python3 .github/scripts/widget_emulator_validate.py "$APK_PATH" /tmp/emulator-diagnostics
+
+      - name: Upload emulator screenshots and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: widget-emulator-validation
+          retention-days: 5
+          path: /tmp/emulator-diagnostics/
+          if-no-files-found: warn
