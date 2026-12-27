@@ -1,0 +1,723 @@
+package st.monochrome.app.widget
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import androidx.media3.common.Player
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import st.monochrome.app.data.Library
+import st.monochrome.app.data.artistLine
+import st.monochrome.app.data.cover
+import st.monochrome.app.data.likedIds
+import st.monochrome.app.playback.DeviceConnect
+import st.monochrome.app.playback.PartyMode
+import st.monochrome.app.playback.ResumeQueue
+import st.monochrome.app.playback.track
+import st.monochrome.core.ConnectPlayback
+import st.monochrome.core.CustomCoversState
+
+data class WidgetTrackSnapshot(
+    val trackId: String,
+    val albumId: String?,
+    val title: String,
+    val artist: String,
+    val artworkUri: String?,
+    val isPlaying: Boolean,
+    val hasPrevious: Boolean,
+    val hasNext: Boolean,
+)
+
+sealed interface LocalPlayerSnapshot {
+    data object Empty : LocalPlayerSnapshot
+    data class Active(val track: WidgetTrackSnapshot) : LocalPlayerSnapshot
+}
+
+data class RemotePlaybackSnapshot(
+    val track: WidgetTrackSnapshot,
+)
+
+data class LibraryAuthoritativeSnapshot(
+    val likedIds: Set<String>,
+    val ready: Boolean,
+)
+
+data class WidgetRenderedState(
+    val displayState: WidgetDisplayState,
+    val artwork: WidgetArtworkResult,
+)
+
+/**
+ * Pure JVM state selector combining local playback, remote/Cast playback, party-following rules,
+ * library favourite status, and cold-start fallback snapshots.
+ */
+internal object WidgetStateAggregator {
+
+    fun select(
+        local: LocalPlayerSnapshot?,
+        remote: RemotePlaybackSnapshot?,
+        partyFollowing: Boolean,
+        resumeFallback: WidgetTrackSnapshot?,
+        likedIds: Set<String>,
+        libraryReady: Boolean,
+    ): WidgetDisplayState {
+        // Remote/Cast takes precedence only when an active remote track exists and user is not following a party host.
+        if (remote != null && !partyFollowing) {
+            return buildActiveState(
+                track = remote.track,
+                source = WidgetPlaybackSource.REMOTE,
+                likedIds = likedIds,
+                libraryReady = libraryReady,
+            )
+        }
+
+        return when (local) {
+            is LocalPlayerSnapshot.Active -> buildActiveState(
+                track = local.track,
+                source = WidgetPlaybackSource.LOCAL,
+                likedIds = likedIds,
+                libraryReady = libraryReady,
+            )
+            LocalPlayerSnapshot.Empty -> WidgetDisplayState.EMPTY
+            null -> {
+                if (resumeFallback == null) {
+                    WidgetDisplayState.EMPTY
+                } else {
+                    buildActiveState(
+                        track = resumeFallback.copy(isPlaying = false),
+                        source = WidgetPlaybackSource.RESUME,
+                        likedIds = likedIds,
+                        libraryReady = libraryReady,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildActiveState(
+        track: WidgetTrackSnapshot,
+        source: WidgetPlaybackSource,
+        likedIds: Set<String>,
+        libraryReady: Boolean,
+    ): WidgetDisplayState {
+        val likeKnown = libraryReady
+        val liked = likeKnown && track.trackId in likedIds
+        return WidgetDisplayState(
+            trackId = track.trackId,
+            albumId = track.albumId,
+            title = track.title,
+            artist = track.artist,
+            artworkUri = track.artworkUri,
+            isPlaying = track.isPlaying,
+            isLiked = liked,
+            isLikeKnown = likeKnown,
+            hasPrevious = track.hasPrevious,
+            hasNext = track.hasNext,
+            source = source,
+        )
+    }
+}
+
+internal data class ArtworkCacheKey(
+    val trackId: String?,
+    val albumId: String?,
+    val artworkUri: String?,
+    val customCovers: CustomCoversState,
+)
+
+/**
+ * Application-scoped coordinator that aggregates local PlaybackService state, DeviceConnect/Cast
+ * remote playback, PartyMode following state, Library favourites, and cold-start fallback state.
+ *
+ * Remains idle when no home-screen widgets are installed ([setWidgetsPresent]).
+ */
+class WidgetPlaybackObserver internal constructor(
+    private val scope: CoroutineScope,
+    private val remotePlaybackFlow: Flow<RemotePlaybackSnapshot?>,
+    private val partyFollowingFlow: Flow<Boolean>,
+    private val libraryFlow: Flow<LibraryAuthoritativeSnapshot>,
+    private val customCoversFlow: Flow<CustomCoversState>,
+    private val artworkLoader: suspend (trackId: String?, albumId: String?, artworkUri: String?) -> WidgetArtworkResult,
+    private val resumeLoader: suspend () -> WidgetTrackSnapshot?,
+    private val snapshotWriter: suspend (state: WidgetDisplayState?, clearedByEmpty: Boolean) -> Boolean,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val coalesceDelayMs: Long = DEFAULT_COALESCE_MS,
+) {
+    constructor(
+        context: Context,
+        connect: DeviceConnect,
+        party: PartyMode,
+        library: Library,
+        customCoversFlow: Flow<CustomCoversState>,
+        scope: CoroutineScope,
+    ) : this(
+        scope = scope,
+        remotePlaybackFlow = connect.status.map { it.remote?.toRemoteSnapshot() },
+        partyFollowingFlow = party.following,
+        libraryFlow = library.authoritative.map { LibraryAuthoritativeSnapshot(it.state.likedIds, it.ready) },
+        customCoversFlow = customCoversFlow,
+        artworkLoader = WidgetArtworkLoader(context)::load,
+        resumeLoader = { loadResumeFallback(context) },
+        snapshotWriter = { state, clearedByEmpty -> persistSnapshot(context, state, clearedByEmpty) },
+    )
+
+    private data class PersistWrite(val state: WidgetDisplayState, val key: String)
+    private data class PersistStep(val state: WidgetDisplayState?, val key: String, val clearedByEmpty: Boolean)
+
+    private val _widgetsPresent = MutableStateFlow(false)
+    val widgetsPresent: StateFlow<Boolean> = _widgetsPresent.asStateFlow()
+
+    private val _localSnapshot = MutableStateFlow<LocalPlayerSnapshot?>(null)
+    private val _resumeFallback = MutableStateFlow<WidgetTrackSnapshot?>(null)
+    private val _renderedState = MutableStateFlow<WidgetRenderedState?>(null)
+    val renderedState: StateFlow<WidgetRenderedState?> = _renderedState.asStateFlow()
+
+    // Player lifecycle state protected by lifecycleLock + monotonic lifecycleGeneration.
+    private val lifecycleLock = Any()
+    private var lifecycleGeneration = 0L
+    private var activePlayer: Player? = null
+    private var registeredPlayer: Player? = null
+    private var registeredListener: Player.Listener? = null
+    private var released = false
+
+    // Observation & persistence state confined to scope / persistLock.
+    private var observationJob: Job? = null
+    private var persistWorkerJob: Job? = null
+    private val persistLock = Any()
+    private val persistSignal = Channel<Unit>(Channel.CONFLATED)
+    private var pendingClearEmpty = false
+    private var pendingClearNone = false
+    private var pendingWrite: PersistWrite? = null
+    private var lastPersistedKey: String? = null
+
+    private var resumeLoadJob: Job? = null
+    private var resumeGeneration = 0L
+    private var resumeLoaded = false
+    private var clearedByLiveEmpty = false
+
+    private var latestDisplayState: WidgetDisplayState = WidgetDisplayState.EMPTY
+    private var artworkJob: Job? = null
+    private var artworkGeneration = 0L
+    private var currentArtworkKey: ArtworkCacheKey? = null
+    private var lastArtworkResult: WidgetArtworkResult = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)
+
+    private var renderSink: ((WidgetRenderedState) -> Unit)? = null
+
+    init {
+        startPersistenceWorker()
+        startObservation()
+    }
+
+    fun setWidgetsPresent(present: Boolean) {
+        if (_widgetsPresent.value == present) return
+        _widgetsPresent.value = present
+        if (present) {
+            ensureResumeLoaded()
+        } else {
+            resumeGeneration++
+            resumeLoadJob?.cancel()
+            resumeLoadJob = null
+            artworkGeneration++
+            artworkJob?.cancel()
+            artworkJob = null
+            currentArtworkKey = null
+            lastArtworkResult = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)
+            latestDisplayState = WidgetDisplayState.EMPTY
+            _renderedState.value = null
+        }
+    }
+
+    fun setRenderSink(sink: ((WidgetRenderedState) -> Unit)?) {
+        renderSink = sink
+        if (sink != null) {
+            _renderedState.value?.let(sink)
+        }
+    }
+
+    fun attachPlayer(player: Player) {
+        val attachGen = synchronized(lifecycleLock) {
+            if (released) return
+            if (activePlayer === player) {
+                lifecycleGeneration
+            } else {
+                activePlayer = player
+                ++lifecycleGeneration
+            }
+        }
+        runOnPlayerLooper(player) {
+            var prevToDetach: Pair<Player, Player.Listener>? = null
+            val listenerToAdd: Player.Listener?
+            synchronized(lifecycleLock) {
+                if (released || activePlayer !== player || lifecycleGeneration != attachGen) return@runOnPlayerLooper
+                if (registeredPlayer === player) {
+                    listenerToAdd = null
+                } else {
+                    if (registeredPlayer != null && registeredListener != null) {
+                        prevToDetach = registeredPlayer!! to registeredListener!!
+                    }
+                    val listener = createPlayerListener(player)
+                    registeredPlayer = player
+                    registeredListener = listener
+                    listenerToAdd = listener
+                }
+            }
+            prevToDetach?.let { (oldPlayer, oldListener) ->
+                runOnPlayerLooper(oldPlayer) { oldPlayer.removeListener(oldListener) }
+            }
+            if (listenerToAdd != null) {
+                player.addListener(listenerToAdd)
+            }
+            val stillValid = synchronized(lifecycleLock) {
+                !released && activePlayer === player && registeredPlayer === player && lifecycleGeneration == attachGen
+            }
+            if (stillValid) {
+                syncFromPlayer(player, attachGen)
+            }
+        }
+    }
+
+    fun detachPlayer(player: Player) {
+        val toDetach = synchronized(lifecycleLock) {
+            if (activePlayer !== player && registeredPlayer !== player) return
+            if (activePlayer === player) {
+                activePlayer = null
+                lifecycleGeneration++
+            }
+            if (registeredPlayer === player && registeredListener != null) {
+                val pair = player to registeredListener!!
+                registeredPlayer = null
+                registeredListener = null
+                pair
+            } else {
+                null
+            }
+        }
+        _localSnapshot.value = null
+        toDetach?.let { (p, listener) ->
+            runOnPlayerLooper(p) { p.removeListener(listener) }
+        }
+    }
+
+    fun release() {
+        val toDetach = synchronized(lifecycleLock) {
+            released = true
+            activePlayer = null
+            lifecycleGeneration++
+            if (registeredPlayer != null && registeredListener != null) {
+                val pair = registeredPlayer!! to registeredListener!!
+                registeredPlayer = null
+                registeredListener = null
+                pair
+            } else {
+                null
+            }
+        }
+        toDetach?.let { (p, listener) ->
+            runOnPlayerLooper(p) { p.removeListener(listener) }
+        }
+        _localSnapshot.value = null
+        artworkGeneration++
+        artworkJob?.cancel()
+        artworkJob = null
+        resumeGeneration++
+        resumeLoadJob?.cancel()
+        resumeLoadJob = null
+        observationJob?.cancel()
+        observationJob = null
+        synchronized(persistLock) {
+            pendingClearEmpty = false
+            pendingClearNone = false
+            pendingWrite = null
+        }
+        persistSignal.close()
+        persistWorkerJob?.cancel()
+        persistWorkerJob = null
+        renderSink = null
+    }
+
+    private fun createPlayerListener(player: Player): Player.Listener = object : Player.Listener {
+        override fun onEvents(p: Player, events: Player.Events) {
+            if (events.containsAny(
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
+                    Player.EVENT_IS_PLAYING_CHANGED,
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_MEDIA_METADATA_CHANGED,
+                    Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
+                    Player.EVENT_TIMELINE_CHANGED,
+                    Player.EVENT_PLAYER_ERROR,
+                    Player.EVENT_REPEAT_MODE_CHANGED,
+                    Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                )
+            ) {
+                syncFromPlayerIfListenerCurrent(player, this)
+            }
+        }
+    }
+
+    private fun runOnPlayerLooper(player: Player, block: () -> Unit) {
+        val looper = player.applicationLooper
+        if (Looper.myLooper() == looper) {
+            block()
+        } else {
+            Handler(looper).post(block)
+        }
+    }
+
+    private fun syncFromPlayer(player: Player, attachGen: Long) {
+        val stillAttached = synchronized(lifecycleLock) {
+            !released && activePlayer === player && registeredPlayer === player && lifecycleGeneration == attachGen
+        }
+        if (!stillAttached) return
+        applyPlayerSnapshot(player)
+    }
+
+    private fun syncFromPlayerIfListenerCurrent(player: Player, listener: Player.Listener) {
+        val stillAttached = synchronized(lifecycleLock) {
+            !released && activePlayer === player && registeredPlayer === player && registeredListener === listener
+        }
+        if (!stillAttached) return
+        applyPlayerSnapshot(player)
+    }
+
+    private fun applyPlayerSnapshot(player: Player) {
+
+        val snapshot = readPlayerSnapshot(player)
+        _localSnapshot.value = snapshot
+        when (snapshot) {
+            is LocalPlayerSnapshot.Active -> {
+                clearedByLiveEmpty = false
+                resumeGeneration++
+                resumeLoadJob?.cancel()
+                resumeLoadJob = null
+                _resumeFallback.value = snapshot.track.copy(isPlaying = false)
+                resumeLoaded = true
+            }
+            LocalPlayerSnapshot.Empty -> {
+                clearedByLiveEmpty = true
+                resumeGeneration++
+                resumeLoadJob?.cancel()
+                resumeLoadJob = null
+                _resumeFallback.value = null
+                resumeLoaded = true
+            }
+        }
+    }
+
+    private fun ensureResumeLoaded() {
+        if (clearedByLiveEmpty || resumeLoaded || resumeLoadJob?.isActive == true) return
+        val gen = resumeGeneration
+        resumeLoadJob = scope.launch {
+            val loaded = withContext(ioDispatcher) { runCatching { resumeLoader() }.getOrNull() }
+            if (gen != resumeGeneration || clearedByLiveEmpty) return@launch
+            resumeLoaded = true
+            if (_localSnapshot.value == null && _resumeFallback.value == null) {
+                _resumeFallback.value = loaded
+            }
+        }
+    }
+
+    private fun startPersistenceWorker() {
+        persistWorkerJob?.cancel()
+        persistWorkerJob = scope.launch {
+            while (isActive) {
+                persistSignal.receiveCatching().getOrNull() ?: break
+                while (isActive) {
+                    val step = synchronized(persistLock) {
+                        when {
+                            pendingClearEmpty -> {
+                                pendingClearEmpty = false
+                                if (lastPersistedKey == CLEARED_EMPTY_KEY) {
+                                    SKIP_STEP
+                                } else {
+                                    PersistStep(state = null, key = CLEARED_EMPTY_KEY, clearedByEmpty = true)
+                                }
+                            }
+                            pendingClearNone -> {
+                                pendingClearNone = false
+                                if (lastPersistedKey == CLEARED_NONE_KEY) {
+                                    SKIP_STEP
+                                } else {
+                                    PersistStep(state = null, key = CLEARED_NONE_KEY, clearedByEmpty = false)
+                                }
+                            }
+                            pendingWrite != null -> {
+                                val write = pendingWrite!!
+                                pendingWrite = null
+                                if (write.key == lastPersistedKey) {
+                                    SKIP_STEP
+                                } else {
+                                    PersistStep(state = write.state, key = write.key, clearedByEmpty = false)
+                                }
+                            }
+                            else -> null
+                        }
+                    } ?: break
+
+                    if (step === SKIP_STEP) continue
+                    val ok = withContext(ioDispatcher + NonCancellable) {
+                        try {
+                            snapshotWriter(step.state, step.clearedByEmpty)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    }
+                    if (ok) {
+                        synchronized(persistLock) {
+                            lastPersistedKey = step.key
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startObservation() {
+        observationJob?.cancel()
+        observationJob = scope.launch {
+            _widgetsPresent
+                .flatMapLatest { present ->
+                    if (!present) {
+                        emptyFlow()
+                    } else {
+                        ensureResumeLoaded()
+                        combine(
+                            _localSnapshot,
+                            remotePlaybackFlow,
+                            partyFollowingFlow,
+                            _resumeFallback,
+                            libraryFlow,
+                            customCoversFlow,
+                        ) { values ->
+                            val local = values[0] as LocalPlayerSnapshot?
+                            val remoteSnapshot = values[1] as RemotePlaybackSnapshot?
+                            val following = values[2] as Boolean
+                            val resume = values[3] as WidgetTrackSnapshot?
+                            val library = values[4] as LibraryAuthoritativeSnapshot
+                            val covers = values[5] as CustomCoversState
+
+                            val displayState = WidgetStateAggregator.select(
+                                local = local,
+                                remote = remoteSnapshot,
+                                partyFollowing = following,
+                                resumeFallback = if (clearedByLiveEmpty) null else resume,
+                                likedIds = library.likedIds,
+                                libraryReady = library.ready,
+                            )
+                            displayState to covers
+                        }
+                            .distinctUntilChangedBy { (state, covers) -> state.coalescingKey() to covers }
+                    }
+                }
+                .collectLatest { (state, covers) ->
+                    if (coalesceDelayMs > 0L) {
+                        delay(coalesceDelayMs)
+                    }
+                    publishState(state, covers)
+                }
+        }
+    }
+
+    private fun publishState(state: WidgetDisplayState, customCovers: CustomCoversState) {
+        latestDisplayState = state
+        enqueuePersistence(state)
+
+        if (!state.isActive) {
+            artworkGeneration++
+            artworkJob?.cancel()
+            artworkJob = null
+            currentArtworkKey = null
+            lastArtworkResult = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)
+            emitRendered(WidgetRenderedState(state, lastArtworkResult))
+            return
+        }
+
+        val artKey = ArtworkCacheKey(
+            trackId = state.trackId,
+            albumId = state.albumId,
+            artworkUri = state.artworkUri,
+            customCovers = customCovers,
+        )
+        val bitmapAlive = lastArtworkResult.bitmap?.let { !it.isRecycled } ?: true
+        if (artKey == currentArtworkKey && bitmapAlive) {
+            // Same artwork key: emit immediately with current placeholder/cached artwork without cancelling in-flight load.
+            emitRendered(WidgetRenderedState(state, lastArtworkResult))
+            return
+        }
+
+        artworkJob?.cancel()
+        val gen = ++artworkGeneration
+        currentArtworkKey = artKey
+        lastArtworkResult = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)
+        // Immediately drop previous-track artwork and publish new track metadata/controls.
+        emitRendered(WidgetRenderedState(state, lastArtworkResult))
+
+        artworkJob = scope.launch {
+            val loaded = try {
+                artworkLoader(state.trackId, state.albumId, state.artworkUri)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            if (!isActive || !_widgetsPresent.value || gen != artworkGeneration || artKey != currentArtworkKey) {
+                return@launch
+            }
+            if (loaded != null) {
+                lastArtworkResult = loaded
+                emitRendered(WidgetRenderedState(latestDisplayState, loaded))
+            }
+        }
+    }
+
+    private fun enqueuePersistence(state: WidgetDisplayState) {
+        synchronized(persistLock) {
+            when (state.source) {
+                WidgetPlaybackSource.LOCAL -> {
+                    val key = "W:${state.trackId}|${state.albumId}|${state.title}|${state.artist}|${state.artworkUri}|${state.hasPrevious}|${state.hasNext}"
+                    pendingClearNone = false
+                    pendingWrite = PersistWrite(state, key)
+                    persistSignal.trySend(Unit)
+                }
+                WidgetPlaybackSource.NONE -> {
+                    pendingWrite = null
+                    if (clearedByLiveEmpty) {
+                        pendingClearEmpty = true
+                        pendingClearNone = false
+                    } else if (!pendingClearEmpty) {
+                        pendingClearNone = true
+                    }
+                    persistSignal.trySend(Unit)
+                }
+                // Remote and restored snapshots never establish or validate a local ResumeQueue.
+                WidgetPlaybackSource.REMOTE, WidgetPlaybackSource.RESUME -> Unit
+            }
+        }
+    }
+
+    private fun emitRendered(rendered: WidgetRenderedState) {
+        _renderedState.value = rendered
+        renderSink?.invoke(rendered)
+    }
+
+    private fun readPlayerSnapshot(player: Player): LocalPlayerSnapshot {
+        if (player.mediaItemCount == 0) return LocalPlayerSnapshot.Empty
+        val item = player.currentMediaItem ?: return LocalPlayerSnapshot.Empty
+        val track = item.track
+        val title = track?.title ?: item.mediaMetadata.title?.toString()
+        if (title.isNullOrBlank()) return LocalPlayerSnapshot.Empty
+        val artist = track?.artistLine ?: item.mediaMetadata.artist?.toString().orEmpty()
+        val artwork = track?.cover ?: item.mediaMetadata.artworkUri?.toString()
+        val activePlaying = player.playerError == null &&
+            player.playbackState != Player.STATE_IDLE &&
+            player.playbackState != Player.STATE_ENDED &&
+            (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING))
+        val canNext = player.hasNextMediaItem() &&
+            (player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT) ||
+                player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM))
+
+        return LocalPlayerSnapshot.Active(
+            WidgetTrackSnapshot(
+                trackId = track?.id ?: item.mediaId,
+                albumId = track?.albumId,
+                title = title,
+                artist = artist,
+                artworkUri = artwork,
+                isPlaying = activePlaying,
+                hasPrevious = player.hasPreviousMediaItem(),
+                hasNext = canNext,
+            ),
+        )
+    }
+
+    internal companion object {
+        const val DEFAULT_COALESCE_MS = 25L
+        private const val CLEARED_EMPTY_KEY = "C:EMPTY"
+        private const val CLEARED_NONE_KEY = "C:NONE"
+        private val SKIP_STEP = PersistStep(state = null, key = "", clearedByEmpty = false)
+
+        fun ConnectPlayback.toRemoteSnapshot(): RemotePlaybackSnapshot? {
+            val t = track ?: return null
+            val q = queue.ifEmpty { listOf(t) }
+            val idx = index.toInt().coerceIn(0, (q.size - 1).coerceAtLeast(0))
+            return RemotePlaybackSnapshot(
+                WidgetTrackSnapshot(
+                    trackId = t.id,
+                    albumId = t.albumId,
+                    title = t.title,
+                    artist = t.artistLine,
+                    artworkUri = t.cover,
+                    isPlaying = playing,
+                    hasPrevious = idx > 0,
+                    hasNext = idx < q.size - 1,
+                ),
+            )
+        }
+
+        fun loadResumeFallback(context: Context): WidgetTrackSnapshot? {
+            val store = WidgetStateStore(context)
+            if (store.isClearedByEmpty()) return null
+
+            val saved = ResumeQueue.load(context)
+            val savedItem = saved?.items?.getOrNull(saved.index)
+            if (saved != null && savedItem != null) {
+                val t = savedItem.track
+                return WidgetTrackSnapshot(
+                    trackId = t.id,
+                    albumId = t.albumId,
+                    title = t.title,
+                    artist = t.artistLine,
+                    artworkUri = t.cover,
+                    isPlaying = false,
+                    hasPrevious = saved.index > 0,
+                    hasNext = saved.index < saved.items.lastIndex,
+                )
+            }
+            val stored = store.read()
+            return if (!stored.isActive) {
+                null
+            } else {
+                WidgetTrackSnapshot(
+                    trackId = stored.trackId.orEmpty(),
+                    albumId = stored.albumId,
+                    title = stored.title.orEmpty(),
+                    artist = stored.artist.orEmpty(),
+                    artworkUri = stored.artworkUri,
+                    isPlaying = false,
+                    hasPrevious = stored.hasPrevious,
+                    hasNext = stored.hasNext,
+                )
+            }
+        }
+
+        fun persistSnapshot(context: Context, state: WidgetDisplayState?, clearedByEmpty: Boolean): Boolean {
+            val store = WidgetStateStore(context)
+            return when {
+                state != null && state.isActive -> store.write(state)
+                clearedByEmpty -> store.markClearedByEmpty()
+                else -> store.clear()
+            }
+        }
+    }
+}

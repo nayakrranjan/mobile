@@ -78,6 +78,7 @@ class PlaybackService : MediaLibraryService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         mixSink.attach(player.playbackLooper)
+        container.widgetObserver.attachPlayer(player)
 
         watch = QueueWatch(player, container, scope)
         nextLoader = NextLoader(this, player, container, dataSource, scope)
@@ -252,6 +253,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        (application as MonoApp).container.widgetObserver.detachPlayer(player)
         sync?.detach()
         sync = null
         partySync?.detach()

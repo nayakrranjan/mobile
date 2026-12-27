@@ -1,10 +1,17 @@
 package st.monochrome.app.data
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import st.monochrome.core.playlistRef
 import st.monochrome.core.LibraryStore as CoreLibrary
 
-class Library internal constructor(private val core: CoreLibrary, val state: StateFlow<LibraryState>) {
+data class AuthoritativeLibrary(val state: LibraryState, val ready: Boolean)
+
+class Library internal constructor(
+    private val core: CoreLibrary,
+    val state: StateFlow<LibraryState>,
+    val authoritative: StateFlow<AuthoritativeLibrary> = MutableStateFlow(AuthoritativeLibrary(state.value, ready = true)),
+) {
     val quality: StreamQuality get() = state.value.quality
 
     fun toggleLike(track: Track) {

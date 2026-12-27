@@ -77,8 +77,8 @@ internal object WidgetRenderSpecMapper {
         }
 
         val playing = active && state.isPlaying
-        val liked = active && state.isLiked
-        val likeVisible = size == WidgetSize.SIZE_4X2 && active
+        val liked = active && state.isLikeKnown && state.isLiked
+        val likeVisible = size == WidgetSize.SIZE_4X2 && active && state.isLikeKnown
         val prevEnabled = active
         val nextEnabled = active && state.hasNext
 

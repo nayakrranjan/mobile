@@ -10,12 +10,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import okhttp3.Cache
 import okhttp3.OkHttpClient
+import st.monochrome.app.data.AuthoritativeLibrary
 import st.monochrome.app.data.Account
 import st.monochrome.app.data.CatalogApi
 import st.monochrome.app.data.CloudSync
@@ -46,6 +49,7 @@ import st.monochrome.app.data.createCore
 import st.monochrome.app.playback.DeviceConnect
 import st.monochrome.app.playback.PartyMode
 import st.monochrome.app.playback.DownloadService
+import st.monochrome.app.widget.WidgetPlaybackObserver
 
 class AppContainer(private val context: Context) {
     val http: OkHttpClient = OkHttpClient.Builder()
@@ -69,7 +73,13 @@ class AppContainer(private val context: Context) {
     val session = PlaybackSession(core.session(), bridge.challenge)
     val resolver = StreamResolver(core.streams(), bridge.sources, bridge.sourceMessages)
     val lyrics = LyricsApi(core.lyrics())
-    val library = Library(core.library(), bridge.library.flow)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    val library = Library(
+        core.library(),
+        bridge.library.flow,
+        bridge.library.snapshot.map { AuthoritativeLibrary(it.value, it.ready) }
+            .stateIn(scope, SharingStarted.Eagerly, AuthoritativeLibrary(bridge.library.snapshot.value.value, bridge.library.snapshot.value.ready)),
+    )
     val streaming = StreamingQuality(context, library)
     val recommendations = Recommendations(core.recommendations())
     val radio = Radio(core)
@@ -95,7 +105,7 @@ class AppContainer(private val context: Context) {
     val party = PartyMode(core.party())
     val updater = Updater(context, http)
 
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    val widgetObserver = WidgetPlaybackObserver(context, connect, party, library, bridge.customCovers, scope)
 
     init {
         scope.launch {

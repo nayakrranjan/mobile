@@ -22,15 +22,19 @@ import st.monochrome.core.SecureStorage
 import st.monochrome.core.SourceChoice
 import st.monochrome.core.defaultApiRoot
 
+internal data class GatedSnapshot<T>(val value: T, val ready: Boolean)
+
 internal class Gated<T>(initial: T) {
     private var revision: ULong? = null
     val flow = MutableStateFlow(initial)
+    val snapshot = MutableStateFlow(GatedSnapshot(initial, ready = false))
 
     @Synchronized
     fun offer(value: T, rev: ULong) {
         if (revision.let { it != null && rev < it }) return
         revision = rev
         flow.value = value
+        snapshot.value = GatedSnapshot(value, ready = true)
     }
 }
 

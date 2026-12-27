@@ -43,6 +43,7 @@ data class WidgetDisplayState(
     val artworkUri: String? = null,
     val isPlaying: Boolean = false,
     val isLiked: Boolean = false,
+    val isLikeKnown: Boolean = true,
     val hasPrevious: Boolean = false,
     val hasNext: Boolean = false,
     val source: WidgetPlaybackSource = WidgetPlaybackSource.NONE,
@@ -60,6 +61,7 @@ data class WidgetDisplayState(
         artworkUri = artworkUri,
         isPlaying = isPlaying,
         isLiked = isLiked,
+        isLikeKnown = isLikeKnown,
         hasPrevious = hasPrevious,
         hasNext = hasNext,
         source = source,
@@ -72,6 +74,7 @@ data class WidgetDisplayState(
             track: Track,
             isPlaying: Boolean,
             isLiked: Boolean = false,
+            isLikeKnown: Boolean = true,
             hasPrevious: Boolean,
             hasNext: Boolean,
             source: WidgetPlaybackSource,
@@ -83,6 +86,7 @@ data class WidgetDisplayState(
             artworkUri = track.cover,
             isPlaying = isPlaying,
             isLiked = isLiked,
+            isLikeKnown = isLikeKnown,
             hasPrevious = hasPrevious,
             hasNext = hasNext,
             source = source,
@@ -98,6 +102,7 @@ data class WidgetStateKey(
     val artworkUri: String?,
     val isPlaying: Boolean,
     val isLiked: Boolean,
+    val isLikeKnown: Boolean,
     val hasPrevious: Boolean,
     val hasNext: Boolean,
     val source: WidgetPlaybackSource,
@@ -126,6 +131,8 @@ data class WidgetSnapshot(
             artist = artist,
             artworkUri = artworkUri,
             isPlaying = false,
+            isLiked = false,
+            isLikeKnown = false,
             hasPrevious = hasPrevious,
             hasNext = hasNext,
             source = WidgetPlaybackSource.RESUME,
@@ -163,24 +170,42 @@ object WidgetSnapshotCodec {
 class WidgetStateStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    @Synchronized
     fun read(): WidgetDisplayState {
+        if (isClearedByEmpty()) return WidgetDisplayState.EMPTY
         val raw = prefs.getString(KEY_SNAPSHOT, null)
         return WidgetSnapshotCodec.decode(raw)?.toPausedDisplayState() ?: WidgetDisplayState.EMPTY
     }
 
-    fun write(state: WidgetDisplayState) {
-        val encoded = WidgetSnapshotCodec.encode(state)
-        prefs.edit().apply {
-            if (encoded == null) remove(KEY_SNAPSHOT) else putString(KEY_SNAPSHOT, encoded)
-        }.apply()
+    @Synchronized
+    fun isClearedByEmpty(): Boolean = prefs.getBoolean(KEY_CLEARED_BY_EMPTY, false)
+
+    @Synchronized
+    fun write(state: WidgetDisplayState): Boolean {
+        val encoded = WidgetSnapshotCodec.encode(state) ?: return clear()
+        val editor = prefs.edit().putString(KEY_SNAPSHOT, encoded)
+        // Only authoritative local playback guarantees that local ResumeQueue on disk is current.
+        if (state.source == WidgetPlaybackSource.LOCAL) {
+            editor.putBoolean(KEY_CLEARED_BY_EMPTY, false)
+        }
+        return editor.commit()
     }
 
-    fun clear() {
-        prefs.edit().remove(KEY_SNAPSHOT).apply()
-    }
+    @Synchronized
+    fun markClearedByEmpty(): Boolean = prefs.edit()
+        .remove(KEY_SNAPSHOT)
+        .putBoolean(KEY_CLEARED_BY_EMPTY, true)
+        .commit()
+
+    @Synchronized
+    fun clear(): Boolean = prefs.edit()
+        .remove(KEY_SNAPSHOT)
+        .remove(KEY_CLEARED_BY_EMPTY)
+        .commit()
 
     private companion object {
         const val PREFS_NAME = "now_playing_widget"
         const val KEY_SNAPSHOT = "snapshot"
+        const val KEY_CLEARED_BY_EMPTY = "cleared_by_empty"
     }
 }
