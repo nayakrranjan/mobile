@@ -53,13 +53,15 @@ jobs:
         if: always()
         run: |
           python3 - <<'PY'
-          import glob, os, xml.etree.ElementTree as ET
+          import glob, html, os, re, xml.etree.ElementTree as ET
 
           files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml"))
           tests = failures = errors = skipped = 0
           suites = []
+          failed_cases = []
           for f in files:
               root = ET.parse(f).getroot()
+              suite_name = root.attrib.get("name", os.path.basename(f))
               t = int(root.attrib.get("tests", 0))
               fl = int(root.attrib.get("failures", 0))
               er = int(root.attrib.get("errors", 0))
@@ -68,7 +70,17 @@ jobs:
               failures += fl
               errors += er
               skipped += sk
-              suites.append((root.attrib.get("name", os.path.basename(f)), t, t - fl - er - sk, fl + er, sk))
+              suites.append((suite_name, t, t - fl - er - sk, fl + er, sk))
+              for tc in root.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      node = tc.find(tag)
+                      if node is not None:
+                          method = tc.attrib.get("name", "")
+                          sdk_match = re.search(r"\[(\d+)\]$", method)
+                          sdk = sdk_match.group(1) if sdk_match else "default/highest"
+                          msg = (node.attrib.get("message") or "").strip()
+                          trace = "\n".join((node.text or "").splitlines()[:45])
+                          failed_cases.append((suite_name, method, sdk, msg, trace))
 
           passed = max(0, tests - failures - errors - skipped)
           lines = [
@@ -89,6 +101,21 @@ jobs:
                   lines.append(f"| `{name}` | {t} | {p} | {f_cnt} | {sk} |")
           else:
               lines.append("_No JUnit XML test reports were generated._")
+
+          if failed_cases:
+              lines += ["", "#### Failed Tests", ""]
+              for suite_name, method, sdk, msg, trace in failed_cases:
+                  esc_msg = html.escape(msg)
+                  esc_trace = html.escape(trace)
+                  lines += [
+                      f"- **`{suite_name}.{method}`** (SDK `{sdk}`)",
+                      "<details>",
+                      "<summary>Failure message and stack trace</summary>",
+                      "",
+                      "<pre><code>" + esc_msg + ("\n\n" + esc_trace if esc_trace else "") + "</code></pre>",
+                      "",
+                      "</details>",
+                  ]
 
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:

@@ -6,11 +6,14 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.os.Build
 import android.text.TextUtils
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -57,6 +60,8 @@ class WidgetRendererTest {
         )
 
         val root = inflateAndMeasure(remoteViews, widthDp = 220, heightDp = 110)
+        val inflated = root.getChildAt(0)
+        val card = root.findViewById<View>(R.id.widget_root)
         val title = root.findViewById<TextView>(R.id.widget_title)
         val artist = root.findViewById<TextView>(R.id.widget_artist)
         val fallback = root.findViewById<ImageView>(R.id.widget_artwork_fallback)
@@ -64,7 +69,11 @@ class WidgetRendererTest {
         val prev = root.findViewById<ImageButton>(R.id.widget_btn_prev)
         val next = root.findViewById<ImageButton>(R.id.widget_btn_next)
         val like = root.findViewById<ImageButton>(R.id.widget_btn_like)
-        val artworkView = root.findViewById<View>(R.id.widget_artwork_frame)
+        val artworkFrame = root.findViewById<View>(R.id.widget_artwork_frame)
+        val artworkView = root.findViewById<View>(R.id.widget_artwork)
+        val metadataStack = title.parent as View
+        val rightContainer = like.parent as View
+        val controlsRow = playPause.parent as View
 
         assertEquals("Show Out With A Very Long Track Name", title.text.toString())
         assertEquals("Kid Cudi, Skepta, Pop Smoke", artist.text.toString())
@@ -80,13 +89,32 @@ class WidgetRendererTest {
         assertTrue(next.isEnabled)
         assertNotNull(root.findViewById<ImageView>(R.id.widget_bg).drawable)
 
+        val diagnostics = buildLayoutDiagnostics(
+            widthDp = 220,
+            heightDp = 110,
+            root = root,
+            inflated = inflated,
+            card = card,
+            artworkFrame = artworkFrame,
+            artworkView = artworkView,
+            rightContainer = rightContainer,
+            metadataStack = metadataStack,
+            title = title,
+            artist = artist,
+            controlsRow = controlsRow,
+            prev = prev,
+            playPause = playPause,
+            next = next,
+            like = like,
+        )
+
         // Verify no vertical clipping or horizontal control/artwork/heart overlap at 220x110dp.
-        assertTrue("Artwork height clipped", artworkView.height > 0 && artworkView.bottom <= root.height)
-        assertTrue("Previous control width collapsed", prev.width > 0)
-        assertTrue("Play/Pause control width collapsed", playPause.width > 0)
-        assertTrue("Next control width collapsed", next.width > 0)
-        assertFalse("Controls overlapped vertically below card", bounds(root, playPause).bottom > root.height)
-        assertFalse("Next button overlapped heart button", Rect.intersects(bounds(root, next), bounds(root, like)))
+        assertTrue("Artwork height clipped\n$diagnostics", artworkFrame.height > 0 && bounds(root, artworkFrame).bottom <= root.height)
+        assertTrue("Previous control width collapsed\n$diagnostics", prev.width > 0)
+        assertTrue("Play/Pause control width collapsed\n$diagnostics", playPause.width > 0)
+        assertTrue("Next control width collapsed\n$diagnostics", next.width > 0)
+        assertFalse("Controls overlapped vertically below card\n$diagnostics", bounds(root, playPause).bottom > root.height)
+        assertFalse("Next button overlapped heart button\n$diagnostics", Rect.intersects(bounds(root, next), bounds(root, like)))
     }
 
     @Test
@@ -308,5 +336,64 @@ class WidgetRendererTest {
         child.getDrawingRect(rect)
         root.offsetDescendantRectToMyCoords(child, rect)
         return rect
+    }
+
+    private fun buildLayoutDiagnostics(
+        widthDp: Int,
+        heightDp: Int,
+        root: FrameLayout,
+        inflated: View,
+        card: View,
+        artworkFrame: View,
+        artworkView: View,
+        rightContainer: View,
+        metadataStack: View,
+        title: TextView,
+        artist: TextView,
+        controlsRow: View,
+        prev: View,
+        playPause: View,
+        next: View,
+        like: View,
+    ): String {
+        val dm = context.resources.displayMetrics
+        val reqW = (widthDp * dm.density).toInt()
+        val reqH = (heightDp * dm.density).toInt()
+
+        fun View.lpSummary(): String {
+            val lp = layoutParams ?: return "lp=null"
+            val margin = (lp as? ViewGroup.MarginLayoutParams)?.let {
+                "m=[${it.leftMargin},${it.topMargin},${it.rightMargin},${it.bottomMargin}]"
+            } ?: ""
+            val frameG = (lp as? FrameLayout.LayoutParams)?.let { "fg=${it.gravity}" } ?: ""
+            val linearInfo = (lp as? LinearLayout.LayoutParams)?.let { "lg=${it.gravity},w=${it.weight}" } ?: ""
+            return "lp=${lp.width}x${lp.height} ${listOf(margin, frameG, linearInfo).filter { it.isNotEmpty() }.joinToString(" ")}"
+        }
+
+        fun View.padSummary(): String = "pad=[$paddingLeft,$paddingTop,$paddingRight,$paddingBottom]"
+        fun View.measSummary(): String = "meas=${measuredWidth}x$measuredHeight actual=${width}x$height"
+        fun View.relParent(): String = "parentRel=[$left,$top,$right,$bottom]"
+        fun View.rootInfo(name: String): String =
+            "$name: rootBounds=${bounds(root, this)} ${relParent()} ${measSummary()} ${padSummary()} ${lpSummary()}"
+
+        return buildString {
+            appendLine("=== Widget Layout Diagnostics ===")
+            appendLine("sdk=${Build.VERSION.SDK_INT} density=${dm.density} scaledDensity=${dm.scaledDensity}")
+            appendLine("requestedDp=${widthDp}x${heightDp}dp requestedPx=${reqW}x${reqH}px")
+            appendLine("root: ${root.measSummary()} ${root.padSummary()}")
+            appendLine(inflated.rootInfo("inflated"))
+            appendLine(card.rootInfo("card"))
+            appendLine(artworkFrame.rootInfo("artworkFrame"))
+            appendLine(artworkView.rootInfo("artworkView"))
+            appendLine(rightContainer.rootInfo("rightContainer"))
+            appendLine(metadataStack.rootInfo("metadataStack"))
+            appendLine("${title.rootInfo("title")} lines=${title.lineCount}")
+            appendLine("${artist.rootInfo("artist")} lines=${artist.lineCount}")
+            appendLine(controlsRow.rootInfo("controlsRow"))
+            appendLine(prev.rootInfo("prev"))
+            appendLine(playPause.rootInfo("playPause"))
+            appendLine(next.rootInfo("next"))
+            appendLine(like.rootInfo("like"))
+        }
     }
 }
