@@ -102,6 +102,32 @@ class WidgetRenderSpecTest {
     }
 
     @Test
+    fun unknownFavouriteStateHidesHeartButtonUntilLibraryAuthoritative() {
+        val state = WidgetDisplayState(
+            trackId = "5",
+            title = "Cold Start Track",
+            artist = "Artist",
+            isPlaying = false,
+            isLiked = false,
+            isLikeKnown = false,
+            hasPrevious = true,
+            hasNext = true,
+            source = WidgetPlaybackSource.RESUME,
+        )
+        val spec = WidgetRenderSpecMapper.map(
+            WidgetSize.SIZE_4X2,
+            state,
+            WidgetPaletteGenerator.DEFAULT,
+            hasArtworkBitmap = false,
+            strings = strings,
+        )
+
+        assertTrue(spec.isActive)
+        assertFalse("Heart button must remain hidden before library is authoritative", spec.likeVisible)
+        assertFalse(spec.isLiked)
+    }
+
+    @Test
     fun compactWidgetNeverShowsLikeAndMaintainsReadableContrastOverWhiteArtwork() {
         val pureWhiteArtwork = 0xFFFFFFFF.toInt()
         val brightPalette = WidgetPaletteGenerator.fromSwatches(
