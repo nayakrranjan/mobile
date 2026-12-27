@@ -827,6 +827,131 @@ class WidgetPlaybackObserverTest {
     }
 
     @Test
+    fun coldStartPreservesExistingClearedEmptyMarkerWithoutSpuriousClearWrites() {
+        val store = WidgetStateStore(context)
+        assertTrue(store.markClearedByEmpty())
+        assertTrue(store.isClearedByEmpty())
+
+        val persisted = mutableListOf<Pair<WidgetDisplayState?, Boolean>>()
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                persisted.add(state to clearedByEmpty)
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue("Cold start must never emit spurious persistence clear ops", persisted.isEmpty())
+        assertTrue("Cold start must preserve existing cleared_by_empty marker on disk", store.isClearedByEmpty())
+        assertNull(WidgetPlaybackObserver.loadResumeFallback(context))
+
+        observer.release()
+    }
+
+    @Test
+    fun authoritativeLocalEmptyWhileRemoteActiveStillInvalidatesLocalResumeMarker() {
+        val store = WidgetStateStore(context)
+        val persistWriter: suspend (WidgetDisplayState?, Boolean) -> Boolean = { state, clearedByEmpty ->
+            WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+        }
+        val observer1 = createObserver(snapshotWriter = persistWriter)
+        observer1.setWidgetsPresent(true)
+
+        val player = TestPlayer().apply {
+            setItems(listOf(mediaItem("local-a", "Track A", "Artist A", null)), index = 0, playing = true)
+        }
+        observer1.attachPlayer(player)
+        pumpMain()
+        assertEquals("local-a", WidgetPlaybackObserver.loadResumeFallback(context)?.trackId)
+        assertFalse(store.isClearedByEmpty())
+
+        // Remote Track B takes precedence for widget display.
+        remoteFlow.value = RemotePlaybackSnapshot(
+            WidgetTrackSnapshot("remote-b", null, "Track B", "Artist B", null, isPlaying = true, hasPrevious = false, hasNext = false),
+        )
+        pumpMain()
+        assertEquals("remote-b", observer1.renderedState.value?.displayState?.trackId)
+        assertEquals(WidgetPlaybackSource.REMOTE, observer1.renderedState.value?.displayState?.source)
+
+        // Local player clears queue while Remote Track B stays active -> display stays REMOTE, yet invalidation persists.
+        player.setItems(emptyList(), index = 0, playing = false)
+        pumpMain()
+        assertEquals("remote-b", observer1.renderedState.value?.displayState?.trackId)
+        assertEquals(WidgetPlaybackSource.REMOTE, observer1.renderedState.value?.displayState?.source)
+        assertTrue("Local Empty while REMOTE active must still persist cleared_by_empty", store.isClearedByEmpty())
+
+        // Remote disconnects -> EMPTY is displayed and invalidation marker remains intact.
+        remoteFlow.value = null
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer1.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+
+        observer1.release()
+
+        // Simulate process recreation while ResumeQueue would otherwise restore stale Track A.
+        val observer2 = createObserver(
+            resumeLoader = {
+                if (WidgetStateStore(context).isClearedByEmpty()) {
+                    null
+                } else {
+                    WidgetTrackSnapshot("local-a", null, "Track A", "Artist A", null, isPlaying = false, hasPrevious = false, hasNext = false)
+                }
+            },
+            snapshotWriter = persistWriter,
+        )
+        observer2.setWidgetsPresent(true)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer2.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+
+        observer2.release()
+    }
+
+    @Test
+    fun absentPlayerEmptyFollowedByAuthoritativeLocalEmptyPersistsInvalidationOnceWithoutExtraRender() {
+        val store = WidgetStateStore(context)
+        val persistLog = mutableListOf<String>()
+        val renderEmissions = mutableListOf<WidgetRenderedState>()
+
+        val observer = createObserver(
+            snapshotWriter = { state, clearedByEmpty ->
+                when {
+                    state != null -> persistLog.add("write:${state.trackId}")
+                    clearedByEmpty -> persistLog.add("clear:empty")
+                    else -> persistLog.add("clear:none")
+                }
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setRenderSink { renderEmissions.add(it) }
+
+        // Initial activation with no local player emits EMPTY once without mutating persistence.
+        observer.setWidgetsPresent(true)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertEquals(1, renderEmissions.size)
+        assertTrue(persistLog.isEmpty())
+        assertFalse(store.isClearedByEmpty())
+
+        // Authoritative Empty local queue persists invalidation despite identical EMPTY visual state, and avoids duplicate writes.
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player)
+        pumpMain()
+        player.forceNotify()
+        pumpMain()
+
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertEquals("Identical EMPTY visual state must remain deduplicated", 1, renderEmissions.size)
+        assertEquals(listOf("clear:empty"), persistLog)
+        assertTrue(store.isClearedByEmpty())
+
+        observer.release()
+    }
+
+    @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun passesArtworkUriTrackIdAndAlbumIdInCorrectOrderAcrossObserverAndLoaderAdapter() {
         val trackFile = File(context.cacheDir, "widget-regression-track-42.png")

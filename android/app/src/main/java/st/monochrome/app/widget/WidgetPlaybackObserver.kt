@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -182,12 +183,16 @@ class WidgetPlaybackObserver internal constructor(
 
     private data class PersistWrite(val state: WidgetDisplayState, val key: String)
     private data class PersistStep(val state: WidgetDisplayState?, val key: String, val clearedByEmpty: Boolean)
+    private data class LocalObservationState(
+        val local: LocalPlayerSnapshot? = null,
+        val resumeFallback: WidgetTrackSnapshot? = null,
+        val clearedByLiveEmpty: Boolean = false,
+    )
 
     private val _widgetsPresent = MutableStateFlow(false)
     val widgetsPresent: StateFlow<Boolean> = _widgetsPresent.asStateFlow()
 
-    private val _localSnapshot = MutableStateFlow<LocalPlayerSnapshot?>(null)
-    private val _resumeFallback = MutableStateFlow<WidgetTrackSnapshot?>(null)
+    private val _localState = MutableStateFlow(LocalObservationState())
     private val _renderedState = MutableStateFlow<WidgetRenderedState?>(null)
     val renderedState: StateFlow<WidgetRenderedState?> = _renderedState.asStateFlow()
 
@@ -205,14 +210,12 @@ class WidgetPlaybackObserver internal constructor(
     private val persistLock = Any()
     private val persistSignal = Channel<Unit>(Channel.CONFLATED)
     private var pendingClearEmpty = false
-    private var pendingClearNone = false
     private var pendingWrite: PersistWrite? = null
     private var lastPersistedKey: String? = null
 
     private var resumeLoadJob: Job? = null
     private var resumeGeneration = 0L
     private var resumeLoaded = false
-    private var clearedByLiveEmpty = false
 
     private var latestDisplayState: WidgetDisplayState = WidgetDisplayState.EMPTY
     private var artworkJob: Job? = null
@@ -231,11 +234,31 @@ class WidgetPlaybackObserver internal constructor(
         if (_widgetsPresent.value == present) return
         _widgetsPresent.value = present
         if (present) {
-            ensureResumeLoaded()
+            when (val local = _localState.value.local) {
+                is LocalPlayerSnapshot.Active -> {
+                    val paused = local.track.copy(isPlaying = false)
+                    resumeLoaded = true
+                    _localState.update { state ->
+                        if (state.local is LocalPlayerSnapshot.Active) {
+                            state.copy(resumeFallback = paused, clearedByLiveEmpty = false)
+                        } else {
+                            state
+                        }
+                    }
+                    enqueueLocalWrite(local.track)
+                }
+                LocalPlayerSnapshot.Empty -> {
+                    resumeLoaded = true
+                    enqueueLocalEmptyInvalidation()
+                }
+                null -> ensureResumeLoaded()
+            }
         } else {
             resumeGeneration++
             resumeLoadJob?.cancel()
             resumeLoadJob = null
+            resumeLoaded = false
+            _localState.update { it.copy(resumeFallback = null) }
             artworkGeneration++
             artworkJob?.cancel()
             artworkJob = null
@@ -311,7 +334,7 @@ class WidgetPlaybackObserver internal constructor(
                 null
             }
         }
-        _localSnapshot.value = null
+        _localState.update { it.copy(local = null) }
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
         }
@@ -334,7 +357,7 @@ class WidgetPlaybackObserver internal constructor(
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
         }
-        _localSnapshot.value = null
+        _localState.value = LocalObservationState()
         artworkGeneration++
         artworkJob?.cancel()
         artworkJob = null
@@ -345,7 +368,6 @@ class WidgetPlaybackObserver internal constructor(
         observationJob = null
         synchronized(persistLock) {
             pendingClearEmpty = false
-            pendingClearNone = false
             pendingWrite = null
         }
         persistSignal.close()
@@ -400,39 +422,61 @@ class WidgetPlaybackObserver internal constructor(
     }
 
     private fun applyPlayerSnapshot(player: Player) {
-
         val snapshot = readPlayerSnapshot(player)
-        _localSnapshot.value = snapshot
+        resumeGeneration++
+        resumeLoadJob?.cancel()
+        resumeLoadJob = null
         when (snapshot) {
             is LocalPlayerSnapshot.Active -> {
-                clearedByLiveEmpty = false
-                resumeGeneration++
-                resumeLoadJob?.cancel()
-                resumeLoadJob = null
-                _resumeFallback.value = snapshot.track.copy(isPlaying = false)
-                resumeLoaded = true
+                val widgetsActive = _widgetsPresent.value
+                if (widgetsActive) {
+                    resumeLoaded = true
+                }
+                _localState.value = LocalObservationState(
+                    local = snapshot,
+                    resumeFallback = if (widgetsActive) snapshot.track.copy(isPlaying = false) else null,
+                    clearedByLiveEmpty = false,
+                )
+                if (widgetsActive) {
+                    enqueueLocalWrite(snapshot.track)
+                }
             }
             LocalPlayerSnapshot.Empty -> {
-                clearedByLiveEmpty = true
-                resumeGeneration++
-                resumeLoadJob?.cancel()
-                resumeLoadJob = null
-                _resumeFallback.value = null
                 resumeLoaded = true
+                _localState.value = LocalObservationState(
+                    local = LocalPlayerSnapshot.Empty,
+                    resumeFallback = null,
+                    clearedByLiveEmpty = true,
+                )
+                if (_widgetsPresent.value) {
+                    enqueueLocalEmptyInvalidation()
+                }
             }
         }
     }
 
     private fun ensureResumeLoaded() {
-        if (clearedByLiveEmpty || resumeLoaded || resumeLoadJob?.isActive == true) return
+        val current = _localState.value
+        if (current.clearedByLiveEmpty || current.local != null || resumeLoaded || resumeLoadJob?.isActive == true) return
         val gen = resumeGeneration
         resumeLoadJob = scope.launch {
             val loaded = withContext(ioDispatcher) { runCatching { resumeLoader() }.getOrNull() }
-            if (gen != resumeGeneration || clearedByLiveEmpty) return@launch
-            resumeLoaded = true
-            if (_localSnapshot.value == null && _resumeFallback.value == null) {
-                _resumeFallback.value = loaded
+            if (gen != resumeGeneration) return@launch
+            var shouldReturn = false
+            _localState.update { state ->
+                if (state.clearedByLiveEmpty) {
+                    shouldReturn = true
+                    state
+                } else {
+                    resumeLoaded = true
+                    if (state.local == null && state.resumeFallback == null) {
+                        state.copy(resumeFallback = loaded)
+                    } else {
+                        state
+                    }
+                }
             }
+            if (shouldReturn) return@launch
         }
     }
 
@@ -450,14 +494,6 @@ class WidgetPlaybackObserver internal constructor(
                                     SKIP_STEP
                                 } else {
                                     PersistStep(state = null, key = CLEARED_EMPTY_KEY, clearedByEmpty = true)
-                                }
-                            }
-                            pendingClearNone -> {
-                                pendingClearNone = false
-                                if (lastPersistedKey == CLEARED_NONE_KEY) {
-                                    SKIP_STEP
-                                } else {
-                                    PersistStep(state = null, key = CLEARED_NONE_KEY, clearedByEmpty = false)
                                 }
                             }
                             pendingWrite != null -> {
@@ -501,27 +537,18 @@ class WidgetPlaybackObserver internal constructor(
                     if (!present) {
                         emptyFlow()
                     } else {
-                        ensureResumeLoaded()
                         combine(
-                            _localSnapshot,
+                            _localState,
                             remotePlaybackFlow,
                             partyFollowingFlow,
-                            _resumeFallback,
                             libraryFlow,
                             customCoversFlow,
-                        ) { values ->
-                            val local = values[0] as LocalPlayerSnapshot?
-                            val remoteSnapshot = values[1] as RemotePlaybackSnapshot?
-                            val following = values[2] as Boolean
-                            val resume = values[3] as WidgetTrackSnapshot?
-                            val library = values[4] as LibraryAuthoritativeSnapshot
-                            val covers = values[5] as CustomCoversState
-
+                        ) { localState, remoteSnapshot, following, library, covers ->
                             val displayState = WidgetStateAggregator.select(
-                                local = local,
+                                local = localState.local,
                                 remote = remoteSnapshot,
                                 partyFollowing = following,
-                                resumeFallback = if (clearedByLiveEmpty) null else resume,
+                                resumeFallback = if (localState.clearedByLiveEmpty) null else localState.resumeFallback,
                                 likedIds = library.likedIds,
                                 libraryReady = library.ready,
                             )
@@ -541,7 +568,6 @@ class WidgetPlaybackObserver internal constructor(
 
     private fun publishState(state: WidgetDisplayState, customCovers: CustomCoversState) {
         latestDisplayState = state
-        enqueuePersistence(state)
 
         if (!state.isActive) {
             artworkGeneration++
@@ -591,28 +617,32 @@ class WidgetPlaybackObserver internal constructor(
         }
     }
 
-    private fun enqueuePersistence(state: WidgetDisplayState) {
+    private fun enqueueLocalWrite(track: WidgetTrackSnapshot) {
+        val state = WidgetDisplayState(
+            trackId = track.trackId,
+            albumId = track.albumId,
+            title = track.title,
+            artist = track.artist,
+            artworkUri = track.artworkUri,
+            isPlaying = false,
+            isLiked = false,
+            isLikeKnown = false,
+            hasPrevious = track.hasPrevious,
+            hasNext = track.hasNext,
+            source = WidgetPlaybackSource.LOCAL,
+        )
+        val key = "W:${track.trackId}|${track.albumId}|${track.title}|${track.artist}|${track.artworkUri}|${track.hasPrevious}|${track.hasNext}"
         synchronized(persistLock) {
-            when (state.source) {
-                WidgetPlaybackSource.LOCAL -> {
-                    val key = "W:${state.trackId}|${state.albumId}|${state.title}|${state.artist}|${state.artworkUri}|${state.hasPrevious}|${state.hasNext}"
-                    pendingClearNone = false
-                    pendingWrite = PersistWrite(state, key)
-                    persistSignal.trySend(Unit)
-                }
-                WidgetPlaybackSource.NONE -> {
-                    pendingWrite = null
-                    if (clearedByLiveEmpty) {
-                        pendingClearEmpty = true
-                        pendingClearNone = false
-                    } else if (!pendingClearEmpty) {
-                        pendingClearNone = true
-                    }
-                    persistSignal.trySend(Unit)
-                }
-                // Remote and restored snapshots never establish or validate a local ResumeQueue.
-                WidgetPlaybackSource.REMOTE, WidgetPlaybackSource.RESUME -> Unit
-            }
+            pendingWrite = PersistWrite(state, key)
+            persistSignal.trySend(Unit)
+        }
+    }
+
+    private fun enqueueLocalEmptyInvalidation() {
+        synchronized(persistLock) {
+            pendingWrite = null
+            pendingClearEmpty = true
+            persistSignal.trySend(Unit)
         }
     }
 
@@ -654,7 +684,6 @@ class WidgetPlaybackObserver internal constructor(
     internal companion object {
         const val DEFAULT_COALESCE_MS = 25L
         private const val CLEARED_EMPTY_KEY = "C:EMPTY"
-        private const val CLEARED_NONE_KEY = "C:NONE"
         private val SKIP_STEP = PersistStep(state = null, key = "", clearedByEmpty = false)
 
         internal fun createArtworkLoader(
