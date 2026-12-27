@@ -610,7 +610,13 @@ class WidgetPlaybackObserver internal constructor(
             if (!isActive || !_widgetsPresent.value || gen != artworkGeneration || artKey != currentArtworkKey) {
                 return@launch
             }
-            if (loaded != null) {
+            if (
+                loaded != null &&
+                (
+                    loaded.bitmap !== lastArtworkResult.bitmap ||
+                        loaded.palette != lastArtworkResult.palette
+                    )
+            ) {
                 lastArtworkResult = loaded
                 emitRendered(WidgetRenderedState(latestDisplayState, loaded))
             }

@@ -952,6 +952,79 @@ class WidgetPlaybackObserverTest {
     }
 
     @Test
+    fun missingArtworkCompletionDoesNotEmitDuplicateRenderWhenFallbackAlreadyDisplayed() {
+        val fallbackGate = CompletableDeferred<WidgetArtworkResult>()
+        val realGate = CompletableDeferred<WidgetArtworkResult>()
+        val paletteOnlyGate = CompletableDeferred<WidgetArtworkResult>()
+        val emissions = mutableListOf<WidgetRenderedState>()
+
+        val observer = createObserver(
+            artworkLoader = { _, trackId, _ ->
+                when (trackId) {
+                    "missing-1" -> fallbackGate.await()
+                    "decoded-2" -> realGate.await()
+                    else -> paletteOnlyGate.await()
+                }
+            },
+        )
+        observer.setRenderSink { emissions.add(it) }
+        observer.setWidgetsPresent(true)
+        pumpMain()
+        emissions.clear()
+
+        // Track 1: immediate fallback render emitted before loader completes.
+        val player = TestPlayer().apply {
+            setItems(
+                listOf(
+                    mediaItem("missing-1", "Missing Art", "Artist 1", null),
+                    mediaItem("decoded-2", "Real Art", "Artist 2", "https://example.com/2.jpg"),
+                    mediaItem("palette-3", "Palette Art", "Artist 3", "https://example.com/3.jpg"),
+                ),
+                index = 0,
+                playing = true,
+            )
+        }
+        observer.attachPlayer(player)
+        pumpMain()
+        assertEquals(1, emissions.size)
+        assertEquals("missing-1", emissions.last().displayState.trackId)
+        assertNull(emissions.last().artwork.bitmap)
+        assertEquals(WidgetPaletteGenerator.DEFAULT, emissions.last().artwork.palette)
+
+        // Completing with identical fallback (null bitmap, DEFAULT palette) must NOT re-emit.
+        fallbackGate.complete(WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT))
+        pumpMain()
+        assertEquals("Identical fallback artwork must not trigger duplicate render", 1, emissions.size)
+
+        // Track 2: immediate placeholder first, then decoded bitmap triggers second render.
+        player.setItems(player.items, index = 1, playing = true)
+        pumpMain()
+        assertEquals(2, emissions.size)
+        assertNull(emissions.last().artwork.bitmap)
+
+        val decodedBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val decodedPalette = WidgetPaletteGenerator.fromSwatches(SwatchCandidates(dominant = 0xFF224466.toInt()))
+        realGate.complete(WidgetArtworkResult(decodedBitmap, decodedPalette))
+        pumpMain()
+        assertEquals(3, emissions.size)
+        assertEquals(decodedBitmap, emissions.last().artwork.bitmap)
+        assertEquals(decodedPalette, emissions.last().artwork.palette)
+
+        // Track 3: palette-only change (null bitmap, non-default palette) must still trigger updated render.
+        player.setItems(player.items, index = 2, playing = true)
+        pumpMain()
+        assertEquals(4, emissions.size)
+        val customPalette = WidgetPaletteGenerator.fromSwatches(SwatchCandidates(vibrant = 0xFF883322.toInt()))
+        paletteOnlyGate.complete(WidgetArtworkResult(null, customPalette))
+        pumpMain()
+        assertEquals(5, emissions.size)
+        assertNull(emissions.last().artwork.bitmap)
+        assertEquals(customPalette, emissions.last().artwork.palette)
+
+        observer.release()
+    }
+
+    @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun passesArtworkUriTrackIdAndAlbumIdInCorrectOrderAcrossObserverAndLoaderAdapter() {
         val trackFile = File(context.cacheDir, "widget-regression-track-42.png")
