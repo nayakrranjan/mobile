@@ -49,6 +49,72 @@ jobs:
         working-directory: android
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
 
+      - name: Publish unit test summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          tests = failures = errors = skipped = 0
+          suites = []
+          for f in files:
+              root = ET.parse(f).getroot()
+              t = int(root.attrib.get("tests", 0))
+              fl = int(root.attrib.get("failures", 0))
+              er = int(root.attrib.get("errors", 0))
+              sk = int(root.attrib.get("skipped", 0))
+              tests += t
+              failures += fl
+              errors += er
+              skipped += sk
+              suites.append((root.attrib.get("name", os.path.basename(f)), t, t - fl - er - sk, fl + er, sk))
+
+          passed = max(0, tests - failures - errors - skipped)
+          lines = [
+              "### Android Unit Test Results (`testDebugUnitTest`)",
+              "",
+              f"- **Executed:** {tests}",
+              f"- **Passed:** {passed}",
+              f"- **Failed:** {failures + errors}",
+              f"- **Skipped:** {skipped}",
+              "",
+          ]
+          if suites:
+              lines += [
+                  "| Suite | Executed | Passed | Failed | Skipped |",
+                  "| --- | ---: | ---: | ---: | ---: |",
+              ]
+              for name, t, p, f_cnt, sk in suites:
+                  lines.append(f"| `{name}` | {t} | {p} | {f_cnt} | {sk} |")
+          else:
+              lines.append("_No JUnit XML test reports were generated._")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+
+      - name: Upload unit test XML & HTML reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            android/app/build/test-results/testDebugUnitTest/**/*.xml
+            android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
       - name: Build Debug APK
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
