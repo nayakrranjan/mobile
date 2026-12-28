@@ -31,21 +31,72 @@ jobs:
       EXPECTED_RUN_ID: "52125229706"
       EXPECTED_ARTIFACT_ID: "17982906380"
       EXPECTED_PHASE4A_COMMIT: "1f430aeef74bbe8c3f2f6f7c4a6a604dc9921463"
+      EXPECTED_APK_SHA256: "951dfb8087225aa391a93c2684a9b8864e22158cd59e3b3781196d2116421862"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Check KVM and runner host diagnostics
+      - name: Enable KVM permissions and check host diagnostics
         run: |
           mkdir -p /tmp/emulator-diagnostics
           {
             echo "Runner OS: $(uname -a)"
             echo "Repository: ${{ github.repository }}"
             echo "Commit: ${{ github.sha }}"
-            echo "--- KVM ---"
+            echo "User/Groups: $(id)"
+            echo "CPU cores: $(nproc)"
+            free -m
+            echo "--- KVM before udev ---"
             ls -la /dev/kvm || echo "/dev/kvm not present"
           } | tee /tmp/emulator-diagnostics/host-kvm.txt
+
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+          EMU_BIN="$ANDROID_HOME/emulator/emulator"
+          {
+            echo "--- KVM after udev ---"
+            ls -la /dev/kvm || echo "/dev/kvm not present"
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+              echo "KVM RW check: PASS"
+              KVM_RW_OK=true
+            else
+              echo "KVM RW check: FAIL"
+              KVM_RW_OK=false
+            fi
+            echo "--- Emulator binary & accel-check ---"
+            if [ ! -x "$EMU_BIN" ]; then
+              echo "Emulator binary missing at $EMU_BIN"
+              exit 1
+            fi
+            "$EMU_BIN" -version | head -n 10 || true
+            set +e
+            ACCEL_OUT="$("$EMU_BIN" -accel-check 2>&1)"
+            ACCEL_RC=$?
+            set -e
+            echo "$ACCEL_OUT"
+            echo "accel-check exit_code=$ACCEL_RC"
+            echo "--- Device profile check ---"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" list device -c 2>/dev/null | grep -Fx "pixel_6" || echo "pixel_6 device profile not listed"
+          } | tee -a /tmp/emulator-diagnostics/host-kvm.txt
+
+          MEM_TOTAL_MB="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
+          if [ "$MEM_TOTAL_MB" -ge 8000 ]; then
+            echo "EMU_RAM_SIZE=4096M" >> "$GITHUB_ENV"
+          else
+            echo "EMU_RAM_SIZE=2048M" >> "$GITHUB_ENV"
+          fi
+
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is not readable/writable after udev rule update"
+            exit 1
+          fi
+          if [ "$ACCEL_RC" -ne 0 ]; then
+            echo "::error::Emulator hardware acceleration check failed (exit_code=$ACCEL_RC)"
+            exit 1
+          fi
 
       - name: Retrieve validated Phase 4A APK or fallback build
         env:
@@ -151,6 +202,7 @@ jobs:
       - name: Inspect APK ABIs, signature, and checksum
         run: |
           BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
           {
             echo "APK_SOURCE=$APK_SOURCE"
             echo "APK_PATH=$APK_PATH"
@@ -164,6 +216,43 @@ jobs:
             "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK_PATH"
           } | tee /tmp/emulator-diagnostics/apk-diagnostics.txt
 
+          if [ "${NEED_FALLBACK:-false}" != "true" ] && [ "${APK_SOURCE}" = "artifact:${EXPECTED_RUN_ID}/app-debug-apk" ]; then
+            if [ "$ACTUAL_SHA256" != "$EXPECTED_APK_SHA256" ]; then
+              echo "::error::APK SHA-256 mismatch: expected $EXPECTED_APK_SHA256, got $ACTUAL_SHA256"
+              exit 1
+            fi
+          fi
+
+      - name: Start bounded live boot diagnostic monitor
+        run: |
+          rm -f /tmp/boot-monitor.stop /tmp/boot-monitor.pid
+          "$ANDROID_HOME/platform-tools/adb" start-server || true
+          cat <<'SH' > /tmp/boot_monitor.sh
+          #!/bin/bash
+          set +e
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          OUT="/tmp/emulator-diagnostics"
+          for i in $(seq 1 45); do
+            [ -f /tmp/boot-monitor.stop ] && break
+            {
+              echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) sample=$i ==="
+              free -m | head -n 2
+              ps -eo pid,pcpu,pmem,stat,comm | grep -E "qemu|emulator" || echo "no qemu/emulator process"
+              timeout 5 "$ADB" devices -l 2>&1
+              if timeout 5 "$ADB" devices 2>/dev/null | grep -q "emulator-"; then
+                echo "sys.boot_completed=$(timeout 5 "$ADB" shell getprop sys.boot_completed 2>&1 | tr -d '\r')"
+                echo "init.svc.bootanim=$(timeout 5 "$ADB" shell getprop init.svc.bootanim 2>&1 | tr -d '\r')"
+                echo "init.svc.surfaceflinger=$(timeout 5 "$ADB" shell getprop init.svc.surfaceflinger 2>&1 | tr -d '\r')"
+                timeout 5 "$ADB" logcat -d -t 80 -b main -b system -b crash > "$OUT/live-boot-logcat-latest.txt" 2>&1
+              fi
+            } >> "$OUT/live-boot-monitor.log" 2>&1
+            sleep 15
+          done
+          SH
+          chmod +x /tmp/boot_monitor.sh
+          nohup /tmp/boot_monitor.sh </dev/null >/dev/null 2>&1 &
+          echo $! > /tmp/boot-monitor.pid
+
       - name: Boot API 34 x86_64 emulator and run widget validation
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
@@ -171,9 +260,39 @@ jobs:
           target: default
           arch: x86_64
           profile: pixel_6
+          cores: 2
+          ram-size: ${{ env.EMU_RAM_SIZE }}
+          emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
-          script: python3 .github/scripts/widget_emulator_validate.py "$APK_PATH" /tmp/emulator-diagnostics
+          script: |
+            touch /tmp/boot-monitor.stop
+            python3 .github/scripts/widget_emulator_validate.py "$APK_PATH" /tmp/emulator-diagnostics
+
+      - name: Stop boot monitor and capture fallback emulator diagnostics
+        if: always()
+        run: |
+          touch /tmp/boot-monitor.stop
+          if [ -f /tmp/boot-monitor.pid ]; then
+            kill "$(cat /tmp/boot-monitor.pid)" >/dev/null 2>&1 || true
+          fi
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          {
+            echo "=== Host memory after emulator step ==="
+            free -m || true
+            echo "=== Running qemu/emulator processes ==="
+            ps aux | grep -E "qemu|emulator" || true
+            echo "=== ADB devices ==="
+            timeout 5 "$ADB" devices -l 2>&1 || true
+            echo "=== Boot properties ==="
+            timeout 5 "$ADB" shell getprop sys.boot_completed 2>&1 || true
+            timeout 5 "$ADB" shell getprop dev.bootcomplete 2>&1 || true
+            timeout 5 "$ADB" shell getprop init.svc.bootanim 2>&1 || true
+            echo "=== AVD tree and config.ini ==="
+            ls -la ~/.android/avd/ 2>&1 || true
+            find ~/.android/avd -maxdepth 2 \( -name "*.ini" -o -name "*.log" \) -exec sh -c 'echo "--- $1 ---"; head -n 120 "$1"' _ {} \; 2>&1 || true
+          } > /tmp/emulator-diagnostics/post-emulator-diagnostics.txt 2>&1 || true
+          timeout 10 "$ADB" logcat -d -t 500 > /tmp/emulator-diagnostics/post-emulator-logcat.txt 2>&1 || true
 
       - name: Upload emulator screenshots and diagnostics
         if: always()
