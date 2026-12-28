@@ -271,27 +271,28 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           script: |
-            set -euo pipefail
+            set -eu
             touch /tmp/boot-monitor.stop
             EMU_BIN="$ANDROID_HOME/emulator/emulator"
-            {
-              echo "--- Post-install emulator version & accel-check ---"
-              if [ -x "$EMU_BIN" ]; then
-                "$EMU_BIN" -version | head -n 10 || true
-                set +e
-                ACCEL_OUT="$("$EMU_BIN" -accel-check 2>&1)"
-                ACCEL_RC=$?
-                set -e
-                echo "$ACCEL_OUT"
-                echo "accel-check exit_code=$ACCEL_RC"
-              else
-                echo "Emulator binary missing at $EMU_BIN"
-                ACCEL_RC=127
-              fi
-            } | tee /tmp/emulator-diagnostics/emulator-accel-check.txt | tee -a /tmp/emulator-diagnostics/host-kvm.txt
-            if [ "${ACCEL_RC:-1}" -ne 0 ]; then
-              echo "::error::Emulator hardware acceleration check failed after installation (exit_code=${ACCEL_RC:-1})"
-              exit 1
+            ACCEL_LOG=/tmp/emulator-diagnostics/emulator-accel-check.txt
+            HOST_LOG=/tmp/emulator-diagnostics/host-kvm.txt
+            ACCEL_RC=0
+            if [ -x "$EMU_BIN" ]; then
+              printf '%s\n' "--- Post-install emulator version & accel-check ---" > "$ACCEL_LOG"
+              "$EMU_BIN" -version > "${ACCEL_LOG}.ver" 2>&1 || true
+              head -n 10 "${ACCEL_LOG}.ver" >> "$ACCEL_LOG" || true
+              rm -f "${ACCEL_LOG}.ver"
+              "$EMU_BIN" -accel-check >> "$ACCEL_LOG" 2>&1 || ACCEL_RC=$?
+            else
+              printf '%s\n' "--- Post-install emulator version & accel-check ---" "Emulator binary missing at $EMU_BIN" > "$ACCEL_LOG"
+              ACCEL_RC=127
+            fi
+            printf 'accel-check exit_code=%s\n' "$ACCEL_RC" >> "$ACCEL_LOG"
+            cat "$ACCEL_LOG"
+            cat "$ACCEL_LOG" >> "$HOST_LOG"
+            if [ "$ACCEL_RC" -ne 0 ]; then
+              echo "::error::Emulator hardware acceleration check failed after installation (exit_code=$ACCEL_RC)"
+              exit "$ACCEL_RC"
             fi
             python3 .github/scripts/widget_emulator_validate.py "$APK_PATH" /tmp/emulator-diagnostics
 
