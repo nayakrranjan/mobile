@@ -181,37 +181,312 @@ def dumpsys_appwidget() -> str:
     return adb(["shell", "dumpsys", "appwidget"]).stdout
 
 
-def count_bound_providers(dumpsys_text: str) -> tuple[int, int]:
-    wide = len(re.findall(r"NowPlayingWideWidgetProvider", dumpsys_text))
-    compact = len(re.findall(r"NowPlayingCompactWidgetProvider", dumpsys_text))
-    return wide, compact
+def parse_bound_widgets(dumpsys_text: str) -> list[dict]:
+    """Parses bound AppWidget records strictly from the `Widgets:` section of `dumpsys appwidget`."""
+    widgets: list[dict] = []
+    in_widgets = False
+    current: dict | None = None
+
+    for line in dumpsys_text.splitlines():
+        if re.match(r"^Widgets:\s*$", line):
+            in_widgets = True
+            continue
+        if in_widgets and re.match(r"^(?:Hosts|Grants|Packages|Providers):", line):
+            break
+        if not in_widgets:
+            continue
+
+        m_hdr = re.match(r"^\s*\[\d+\]\s+id=(\d+)", line)
+        if m_hdr:
+            if current is not None:
+                widgets.append(current)
+            current = {"id": int(m_hdr.group(1)), "host_pkg": "", "host_id": "", "provider": ""}
+            continue
+
+        if current is None:
+            continue
+
+        m_host = re.search(r"host=HostId\{[^}]*hostId:(\d+)[^}]*pkg:([^\s}]+)", line)
+        if m_host:
+            current["host_id"] = m_host.group(1)
+            current["host_pkg"] = m_host.group(2)
+
+        m_prov = re.search(r"provider=ProviderId\{[^}]*cmp:ComponentInfo\{([^}]+)\}", line)
+        if m_prov:
+            current["provider"] = m_prov.group(1)
+
+    if current is not None:
+        widgets.append(current)
+    return widgets
 
 
 def get_bound_widget_ids(dumpsys_text: str) -> dict[str, list[int]]:
-    """Extracts bound appWidgetIds per Monochrome provider from `dumpsys appwidget`."""
+    """Extracts bound appWidgetIds per Monochrome provider strictly from `Widgets:`."""
     ids: dict[str, list[int]] = {"wide": [], "compact": []}
-    for line in dumpsys_text.splitlines():
-        if "WidgetId" in line or "appWidgetId=" in line or "id=" in line:
-            if "NowPlayingWideWidgetProvider" in line:
-                m = re.search(r"(?:appWidgetId=|WidgetId\s*#?:?\s*|id=)(\d+)", line)
-                if m:
-                    ids["wide"].append(int(m.group(1)))
-            elif "NowPlayingCompactWidgetProvider" in line:
-                m = re.search(r"(?:appWidgetId=|WidgetId\s*#?:?\s*|id=)(\d+)", line)
-                if m:
-                    ids["compact"].append(int(m.group(1)))
-    # Also scan Widgets section: "WidgetId #N ... ProviderId{...NowPlaying...}"
-    for m in re.finditer(r"WidgetId\s*#(\d+).*?(NowPlayingWideWidgetProvider|NowPlayingCompactWidgetProvider)", dumpsys_text, re.S):
-        wid = int(m.group(1))
-        key = "wide" if "Wide" in m.group(2) else "compact"
-        if wid not in ids[key]:
-            ids[key].append(wid)
+    for w in parse_bound_widgets(dumpsys_text):
+        prov = w.get("provider", "")
+        if "NowPlayingWideWidgetProvider" in prov:
+            ids["wide"].append(w["id"])
+        elif "NowPlayingCompactWidgetProvider" in prov:
+            ids["compact"].append(w["id"])
     return ids
 
 
-def go_home_ready(out_dir: Path, dump_name: str = "ui-home.xml") -> ET.Element | None:
+def count_bound_providers(dumpsys_text: str) -> tuple[int, int]:
+    ids = get_bound_widget_ids(dumpsys_text)
+    return len(ids["wide"]), len(ids["compact"])
+
+
+def get_launcher_bound_widgets(dumpsys_text: str, provider_substring: str) -> list[dict]:
+    return [
+        w
+        for w in parse_bound_widgets(dumpsys_text)
+        if provider_substring in w.get("provider", "")
+        and ("launcher" in w.get("host_pkg", "").lower() or w.get("host_pkg", "") == "")
+    ]
+
+
+def collect_workspace_widgets(root: ET.Element | None) -> list[dict]:
+    """Collects non-QSB AppWidgetHostView/LauncherAppWidgetHostView widgets rendered on workspace."""
+    if root is None:
+        return []
+    found: list[dict] = []
+    for node in root.iter("node"):
+        cls = node.attrib.get("class", "")
+        rid = node.attrib.get("resource-id", "")
+        if ("AppWidgetHostView" in cls) and ("qsb_widget" not in rid):
+            b = parse_bounds(node.attrib.get("bounds", ""))
+            if b is None or b[2] <= b[0] or b[3] <= b[1]:
+                continue
+            texts = [
+                n.attrib.get("text", "").strip()
+                for n in node.iter("node")
+                if n.attrib.get("text", "").strip()
+            ]
+            descs = [
+                n.attrib.get("content-desc", "").strip()
+                for n in node.iter("node")
+                if n.attrib.get("content-desc", "").strip()
+            ]
+            found.append({"class": cls.split(".")[-1], "bounds": b, "texts": texts, "descs": descs})
+    return found
+
+
+def analyze_workspace(root: ET.Element | None) -> dict:
+    """
+    Inspects Launcher3 workspace XML hierarchy to identify workspace bounds, grid geometry,
+    QSB search bar, app icons, existing widgets, hotseat, and free cell footprints.
+    """
+    grid_bounds = (23, 156, 1057, 2043)
+    workspace_bounds = (0, 128, 1080, 2071)
+    hotseat_bounds = (0, 2106, 1080, 2400)
+    obstacles: list[dict] = []
+
+    if root is not None:
+        ws_node = find_node(root, res_id_contains="workspace")
+        if ws_node is not None:
+            workspace_bounds = ws_node[1]
+            # Locate the inner CellLayout / ViewGroup inside workspace representing the page grid.
+            for child in ws_node[0].iter("node"):
+                cls = child.attrib.get("class", "")
+                if cls.endswith("ViewGroup"):
+                    b = parse_bounds(child.attrib.get("bounds", ""))
+                    if b and (b[2] - b[0]) >= 900 and (b[3] - b[1]) >= 1500 and (b[2] - b[0]) < 1070:
+                        grid_bounds = b
+                        break
+        hs_node = find_node(root, res_id_contains="hotseat")
+        if hs_node is not None:
+            hotseat_bounds = hs_node[1]
+
+        parent_map = {child: parent for parent in root.iter("node") for child in parent}
+
+        def under_res(node: ET.Element, suffix: str) -> bool:
+            cur: ET.Element | None = node
+            while cur is not None:
+                if suffix in cur.attrib.get("resource-id", ""):
+                    return True
+                cur = parent_map.get(cur)
+            return False
+
+        def under_widget_host(node: ET.Element) -> bool:
+            cur: ET.Element | None = parent_map.get(node)
+            while cur is not None:
+                if "AppWidgetHostView" in cur.attrib.get("class", ""):
+                    return True
+                cur = parent_map.get(cur)
+            return False
+
+        for node in root.iter("node"):
+            if under_res(node, "hotseat"):
+                continue
+            cls = node.attrib.get("class", "")
+            rid = node.attrib.get("resource-id", "")
+            b = parse_bounds(node.attrib.get("bounds", ""))
+            if b is None or b[2] <= b[0] or b[3] <= b[1]:
+                continue
+
+            if "search_container_workspace" in rid or "qsb_widget" in rid:
+                obstacles.append({"kind": "search_widget", "label": "qsb_widget", "bounds": b})
+            elif "AppWidgetHostView" in cls and "qsb_widget" not in rid:
+                texts = [n.attrib.get("text", "") for n in node.iter("node") if n.attrib.get("text")]
+                obstacles.append({"kind": "placed_widget", "label": ", ".join(texts) or cls.split(".")[-1], "bounds": b})
+            elif cls.endswith("TextView") and not under_widget_host(node):
+                label = node.attrib.get("text", "") or node.attrib.get("content-desc", "")
+                if label and b[1] >= grid_bounds[1] - 20 and b[3] <= hotseat_bounds[1]:
+                    obstacles.append({"kind": "app_icon", "label": label, "bounds": b})
+
+    # De-duplicate identical obstacle boxes.
+    deduped: list[dict] = []
+    seen_boxes: set[tuple[str, tuple[int, int, int, int]]] = set()
+    for ob in obstacles:
+        key = (ob["kind"], ob["bounds"])
+        if key not in seen_boxes:
+            seen_boxes.add(key)
+            deduped.append(ob)
+
+    cols, rows = 5, 5
+    gx0, gy0, gx1, gy1 = grid_bounds
+    cell_w = (gx1 - gx0) / cols
+    cell_h = (gy1 - gy0) / rows
+    pad = 14
+    occupancy: list[list[bool]] = []
+    for r in range(rows):
+        row_occ = []
+        cy0 = gy0 + r * cell_h + pad
+        cy1 = gy0 + (r + 1) * cell_h - pad
+        for c in range(cols):
+            cx0 = gx0 + c * cell_w + pad
+            cx1 = gx0 + (c + 1) * cell_w - pad
+            occupied = any(
+                ob["bounds"][0] < cx1 and ob["bounds"][2] > cx0 and ob["bounds"][1] < cy1 and ob["bounds"][3] > cy0
+                for ob in deduped
+            )
+            row_occ.append(occupied)
+        occupancy.append(row_occ)
+
+    return {
+        "workspace_bounds": workspace_bounds,
+        "grid_bounds": grid_bounds,
+        "hotseat_bounds": hotseat_bounds,
+        "cols": cols,
+        "rows": rows,
+        "cell_w": cell_w,
+        "cell_h": cell_h,
+        "obstacles": deduped,
+        "occupancy": occupancy,
+    }
+
+
+def find_free_footprints(ws_info: dict, span_cols: int, span_rows: int) -> list[dict]:
+    """Finds all contiguous unoccupied `span_cols x span_rows` regions in the workspace grid."""
+    occ = ws_info["occupancy"]
+    rows = ws_info["rows"]
+    cols = ws_info["cols"]
+    gx0, gy0, _, _ = ws_info["grid_bounds"]
+    cw = ws_info["cell_w"]
+    ch = ws_info["cell_h"]
+    regions: list[dict] = []
+
+    for r in range(rows - span_rows + 1):
+        for c in range(cols - span_cols + 1):
+            free = all(
+                not occ[rr][cc]
+                for rr in range(r, r + span_rows)
+                for cc in range(c, c + span_cols)
+            )
+            if free:
+                bx0 = int(round(gx0 + c * cw))
+                by0 = int(round(gy0 + r * ch))
+                bx1 = int(round(gx0 + (c + span_cols) * cw))
+                by1 = int(round(gy0 + (r + span_rows) * ch))
+                regions.append(
+                    {
+                        "col": c,
+                        "row": r,
+                        "cols": span_cols,
+                        "rows": span_rows,
+                        "bounds": (bx0, by0, bx1, by1),
+                        "center": ((bx0 + bx1) // 2, (by0 + by1) // 2),
+                    }
+                )
+    return regions
+
+
+def choose_drop_candidates(ws_info: dict, span_cols: int, span_rows: int, preferred_points: list[tuple[int, int]]) -> list[dict]:
+    """
+    Ranks unoccupied workspace drop targets using exact footprint calculation.
+    Only admits a preferred coordinate if a full unoccupied footprint contains it.
+    """
+    regions = find_free_footprints(ws_info, span_cols, span_rows)
+    candidates: list[dict] = []
+    seen: set[tuple[int, int]] = set()
+
+    # Check if an entire row band has all 5 columns free for span_rows (e.g. centered 4x2 across 5 cols).
+    occ = ws_info["occupancy"]
+    gx0, gy0, gx1, _ = ws_info["grid_bounds"]
+    ch = ws_info["cell_h"]
+    for r in range(ws_info["rows"] - span_rows + 1):
+        if span_cols == 4 and all(not occ[rr][cc] for rr in range(r, r + span_rows) for cc in range(ws_info["cols"])):
+            by0 = int(round(gy0 + r * ch))
+            by1 = int(round(gy0 + (r + span_rows) * ch))
+            center_pt = ((gx0 + gx1) // 2, (by0 + by1) // 2)
+            if center_pt not in seen:
+                seen.add(center_pt)
+                candidates.append(
+                    {
+                        "point": center_pt,
+                        "footprint": (gx0, by0, gx1, by1),
+                        "reason": f"centered_band_rows_{r}_{r+span_rows-1}",
+                        "page": 1,
+                    }
+                )
+
+    for reg in regions:
+        bx0, by0, bx1, by1 = reg["bounds"]
+        for px, py in preferred_points:
+            # Ensure point stays comfortably away from occupied edges inside the free footprint.
+            if (bx0 + 60) <= px <= (bx1 - 60) and (by0 + 120) <= py <= (by1 - 120):
+                if (px, py) not in seen:
+                    seen.add((px, py))
+                    candidates.append(
+                        {
+                            "point": (px, py),
+                            "footprint": reg["bounds"],
+                            "reason": f"preferred_inside_free_{reg['col']}_{reg['row']}",
+                            "page": 1,
+                        }
+                    )
+
+    for reg in regions:
+        pt = reg["center"]
+        if pt not in seen:
+            seen.add(pt)
+            candidates.append(
+                {
+                    "point": pt,
+                    "footprint": reg["bounds"],
+                    "reason": f"free_footprint_col{reg['col']}_row{reg['row']}",
+                    "page": 1,
+                }
+            )
+
+    if not candidates:
+        # Fallback: navigate to workspace page 2 and target centered area.
+        gx0, gy0, gx1, gy1 = ws_info["grid_bounds"]
+        candidates.append(
+            {
+                "point": ((gx0 + gx1) // 2, int(gy0 + 1.5 * ws_info["cell_h"])),
+                "footprint": ws_info["grid_bounds"],
+                "reason": "page2_fallback",
+                "page": 2,
+            }
+        )
+    return candidates
+
+
+def go_home_ready(out_dir: Path, dump_name: str = "ui-home.xml", page: int = 1) -> ET.Element | None:
     adb(["shell", "input", "keyevent", "KEYCODE_HOME"])
-    return wait_for(
+    root = wait_for(
         lambda: dump_ui(out_dir, dump_name)
         if "launcher" in adb(["shell", "dumpsys", "window", "displays"]).stdout.lower()
         or "launcher" in adb(["shell", "dumpsys", "activity", "activities"]).stdout.lower()
@@ -219,30 +494,131 @@ def go_home_ready(out_dir: Path, dump_name: str = "ui-home.xml") -> ET.Element |
         timeout_s=10.0,
         interval_s=0.5,
     )
+    if page > 1 and root is not None:
+        for _ in range(page - 1):
+            adb(["shell", "input", "swipe", "920", "1100", "160", "1100", "350"])
+            time.sleep(0.4)
+        root = dump_ui(out_dir, f"{Path(dump_name).stem}-p{page}.xml")
+    return root
 
 
-def find_widget_in_picker(out_dir: Path, label: str, tag: str) -> tuple[ET.Element, tuple[int, int, int, int]] | None:
-    """Opens Launcher3 widget picker, filters/scrolls to Monochrome, and returns node+bounds for `label`."""
-    home_root = go_home_ready(out_dir, f"ui-pre-picker-{tag}.xml")
+def extract_widget_cell_preview(root: ET.Element | None, label: str) -> dict | None:
+    """
+    Matches exact `widget_name` text == `label`, finds its enclosing `WidgetCell`
+    (or nearest common ancestor containing both `widget_name` and `widget_preview_container`),
+    and returns preview container metadata and coordinates.
+    """
+    if root is None:
+        return None
+
+    parent_map = {child: parent for parent in root.iter("node") for child in parent}
+
+    def find_preview_in_subtree(container: ET.Element, lbl_bounds: tuple[int, int, int, int]) -> tuple[ET.Element, tuple[int, int, int, int]] | None:
+        for n in container.iter("node"):
+            rid = n.attrib.get("resource-id", "")
+            if rid.endswith("widget_preview_container"):
+                pb = parse_bounds(n.attrib.get("bounds", ""))
+                if pb and pb[2] > pb[0] and pb[3] > pb[1]:
+                    return n, pb
+        # Fallback within the same cell: a long-clickable preview view located above label_bounds.
+        for n in container.iter("node"):
+            if n.attrib.get("long-clickable") == "true":
+                pb = parse_bounds(n.attrib.get("bounds", ""))
+                if pb and pb[2] > pb[0] and pb[3] > pb[1] and pb[3] <= lbl_bounds[1] + 20:
+                    return n, pb
+        return None
+
+    # Primary strategy: explicit Launcher3 WidgetCell nodes.
+    for cell in root.iter("node"):
+        if not cell.attrib.get("class", "").endswith("WidgetCell"):
+            continue
+        label_node = None
+        label_bounds = None
+        dims_text = ""
+        for child in cell.iter("node"):
+            rid = child.attrib.get("resource-id", "")
+            txt = child.attrib.get("text", "")
+            if rid.endswith("widget_name") and txt == label:
+                b = parse_bounds(child.attrib.get("bounds", ""))
+                if b and b[2] > b[0] and b[3] > b[1]:
+                    label_node, label_bounds = child, b
+            elif rid.endswith("widget_dims") and txt:
+                dims_text = txt
+        if label_node is None or label_bounds is None:
+            continue
+
+        preview = find_preview_in_subtree(cell, label_bounds)
+        if preview is None:
+            continue
+        pnode, pbounds = preview
+        return {
+            "label": label,
+            "dims": dims_text,
+            "cell_class": cell.attrib.get("class", "").split(".")[-1],
+            "cell_bounds": parse_bounds(cell.attrib.get("bounds", "")),
+            "label_bounds": label_bounds,
+            "preview_res_id": pnode.attrib.get("resource-id", ""),
+            "preview_class": pnode.attrib.get("class", "").split(".")[-1],
+            "preview_bounds": pbounds,
+            "preview_center": center(pbounds),
+            "clickable": pnode.attrib.get("clickable", ""),
+            "long_clickable": pnode.attrib.get("long-clickable", ""),
+        }
+
+    # Secondary fallback if WidgetCell node class isn't exposed: walk up ancestors from exact widget_name match.
+    for n in root.iter("node"):
+        if n.attrib.get("resource-id", "").endswith("widget_name") and n.attrib.get("text", "") == label:
+            lb = parse_bounds(n.attrib.get("bounds", ""))
+            if not lb:
+                continue
+            cur = parent_map.get(n)
+            while cur is not None:
+                # Stop before crossing into TableLayout / GridView holding multiple widget cells.
+                names_in_cur = [
+                    x.attrib.get("text", "")
+                    for x in cur.iter("node")
+                    if x.attrib.get("resource-id", "").endswith("widget_name")
+                ]
+                if len(names_in_cur) > 1:
+                    break
+                preview = find_preview_in_subtree(cur, lb)
+                if preview is not None:
+                    pnode, pbounds = preview
+                    return {
+                        "label": label,
+                        "dims": "",
+                        "cell_class": cur.attrib.get("class", "").split(".")[-1],
+                        "cell_bounds": parse_bounds(cur.attrib.get("bounds", "")),
+                        "label_bounds": lb,
+                        "preview_res_id": pnode.attrib.get("resource-id", ""),
+                        "preview_class": pnode.attrib.get("class", "").split(".")[-1],
+                        "preview_bounds": pbounds,
+                        "preview_center": center(pbounds),
+                        "clickable": pnode.attrib.get("clickable", ""),
+                        "long_clickable": pnode.attrib.get("long-clickable", ""),
+                    }
+                cur = parent_map.get(cur)
+    return None
+
+
+def find_widget_in_picker(out_dir: Path, label: str, tag: str, page: int = 1) -> dict | None:
+    """Opens Launcher3 widget picker, expands/searches Monochrome, and returns the verified preview target."""
+    home_root = go_home_ready(out_dir, f"ui-pre-picker-{tag}.xml", page=page)
     if home_root is None:
         return None
-    # Long-press upper-middle clear area of Pixel 6 1080x2400 workspace.
-    adb(["shell", "input", "swipe", "540", "1300", "540", "1300", "1100"])
+
+    # Open launcher options via long-press on a clear area (middle-left margin / blank spot below QSB).
+    adb(["shell", "input", "swipe", "120", "1300", "120", "1300", "1100"])
     widgets_btn = wait_for(lambda: find_node(dump_ui(out_dir, f"ui-menu-{tag}.xml"), text="Widgets"), timeout_s=6.0)
     if not widgets_btn:
         return None
     wx, wy = center(widgets_btn[1])
     adb(["shell", "input", "tap", str(wx), str(wy)])
 
-    # Wait for widget picker to appear.
-    picker = wait_for(
-        lambda: dump_ui(out_dir, f"ui-picker-{tag}-0.xml"),
-        timeout_s=6.0,
-    )
+    picker = wait_for(lambda: dump_ui(out_dir, f"ui-picker-{tag}-0.xml"), timeout_s=6.0)
     if picker is None:
         return None
 
-    # Expand Monochrome header or search for Monochrome if search bar exists.
     search_node = find_node(picker, text_contains="Search widgets") or find_node(picker, res_id_contains="widgets_search_bar")
     if search_node is not None:
         sx, sy = center(search_node[1])
@@ -258,52 +634,141 @@ def find_widget_in_picker(out_dir: Path, label: str, tag: str) -> tuple[ET.Eleme
     for attempt in range(8):
         if picker is None:
             picker = dump_ui(out_dir, f"ui-picker-{tag}-{attempt}.xml")
-        target = find_node(picker, text=label)
-        if target is not None:
-            return target
-        mono_header = find_node(picker, text="Monochrome")
-        if mono_header is not None:
-            hx, hy = center(mono_header[1])
-            adb(["shell", "input", "tap", str(hx), str(hy)])
-            picker = dump_ui(out_dir, f"ui-picker-{tag}-exp-{attempt}.xml")
-            target = find_node(picker, text=label)
-            if target is not None:
-                return target
-        adb(["shell", "input", "swipe", "540", "1800", "540", "700", "500"])
+
+        cell_info = extract_widget_cell_preview(picker, label)
+        if cell_info is None:
+            mono_header = find_node(picker, text="Monochrome")
+            if mono_header is not None:
+                hx, hy = center(mono_header[1])
+                adb(["shell", "input", "tap", str(hx), str(hy)])
+                picker = dump_ui(out_dir, f"ui-picker-{tag}-exp-{attempt}.xml")
+                cell_info = extract_widget_cell_preview(picker, label)
+
+        if cell_info is not None:
+            px0, py0, px1, py1 = cell_info["preview_bounds"]
+            # Ensure preview container is comfortably onscreen (above navbar, below search bar).
+            if py0 >= 320 and py1 <= 2200 and (py1 - py0) >= 80:
+                return cell_info
+
+        # Scroll picker down to reveal or fully center the target WidgetCell preview.
+        adb(["shell", "input", "swipe", "540", "1750", "540", "900", "450"])
         picker = dump_ui(out_dir, f"ui-picker-{tag}-scroll-{attempt}.xml")
     return None
 
 
-def add_widget_from_picker(out_dir: Path, label: str, provider_substring: str, drop_x: int, drop_y: int, tag: str) -> bool:
-    before_dump = dumpsys_appwidget()
-    before_count = len(re.findall(provider_substring, before_dump))
-    found = find_widget_in_picker(out_dir, label, tag)
-    if found is None:
-        return False
-    _, bounds = found
-    if tag == "wide":
-        screencap(out_dir, "02-widget-picker.png")
-    # Drag starting slightly below the label toward the preview / onto workspace.
-    src_x, src_y = center(bounds)
-    drag_y = min(2100, bounds[3] + 90)
-    # Try dragging preview first; if count unchanged, retry dragging label center.
-    for sy in (drag_y, src_y):
-        adb(["shell", "input", "swipe", str(src_x), str(sy), str(drop_x), str(drop_y), "1400"])
-        bound = wait_for(
-            lambda: len(re.findall(provider_substring, dumpsys_appwidget())) > before_count,
-            timeout_s=6.0,
-            interval_s=0.5,
+def handle_confirmation_dialog(out_dir: Path, tag: str, attempt_idx: int) -> str | None:
+    """Checks for an AppWidget confirmation/permission dialog after drop and accepts it if shown."""
+    ui = dump_ui(out_dir, f"ui-post-drop-{tag}-a{attempt_idx}.xml")
+    if ui is None:
+        return None
+    for btn_text in ("Add automatically", "Add", "Allow", "Create", "OK"):
+        node = find_node(ui, text=btn_text)
+        if node is not None:
+            screencap(out_dir, f"dialog-{tag}-a{attempt_idx}.png")
+            bx, by = center(node[1])
+            adb(["shell", "input", "tap", str(bx), str(by)])
+            return btn_text
+    return None
+
+
+def add_widget_from_picker(
+    out_dir: Path,
+    label: str,
+    provider_substring: str,
+    span_cols: int,
+    span_rows: int,
+    preferred_points: list[tuple[int, int]],
+    tag: str,
+    diag_log: list[str],
+) -> tuple[bool, dict]:
+    """
+    Analyzes workspace free cells, opens picker, locates the target WidgetCell's
+    `widget_preview_container`, executes `adb shell input draganddrop`, confirms placement,
+    and verifies a new bound widget ID in `dumpsys appwidget` plus workspace UI presence.
+    """
+    home_before = go_home_ready(out_dir, f"ui-ws-before-{tag}.xml")
+    ws_info = analyze_workspace(home_before)
+    candidates = choose_drop_candidates(ws_info, span_cols, span_rows, preferred_points)
+    before_aw = dumpsys_appwidget()
+    before_widgets = get_launcher_bound_widgets(before_aw, provider_substring)
+    before_ids = {w["id"] for w in before_widgets}
+
+    diag_log.append(f"=== Placement attempt for {label!r} ({provider_substring}) tag={tag} ===")
+    diag_log.append(f"Workspace grid_bounds={ws_info['grid_bounds']}, hotseat={ws_info['hotseat_bounds']}")
+    diag_log.append(f"Obstacles before: {ws_info['obstacles']}")
+    diag_log.append(f"Occupancy grid (5x5): {ws_info['occupancy']}")
+    diag_log.append(f"Candidate drop targets: {candidates}")
+    diag_log.append(f"Bound launcher widgets before: {before_widgets}")
+
+    attempt_limit = min(3, max(1, len(candidates)))
+    for idx in range(attempt_limit):
+        cand = candidates[idx]
+        target_page = cand["page"]
+        cell_info = find_widget_in_picker(out_dir, label, f"{tag}-a{idx}", page=target_page)
+        if cell_info is None:
+            diag_log.append(f"Attempt {idx}: widget preview not found in picker for label={label!r}")
+            continue
+
+        if tag == "wide" and idx == 0:
+            screencap(out_dir, "02-widget-picker.png")
+        screencap(out_dir, f"picker-{tag}-a{idx}-before.png")
+
+        sx, sy = cell_info["preview_center"]
+        dx, dy = cand["point"]
+        cmd = ["shell", "input", "draganddrop", str(sx), str(sy), str(dx), str(dy), "1500"]
+        diag_log.append(
+            f"Attempt {idx}: matched={cell_info} | drop_cand={cand} | cmd=adb {' '.join(cmd)}"
         )
-        if bound:
-            return True
-        # Re-open picker if it closed after failed drop.
-        if find_node(dump_ui(out_dir, f"ui-retry-{tag}.xml"), text=label) is None:
-            found2 = find_widget_in_picker(out_dir, label, f"{tag}-retry")
-            if found2 is None:
-                break
-            src_x, src_y = center(found2[1])
-            drag_y = min(2100, found2[1][3] + 90)
-    return False
+
+        drag_res = adb(cmd, timeout=30)
+        diag_log.append(
+            f"Attempt {idx} draganddrop exit_code={drag_res.returncode}, "
+            f"stdout={drag_res.stdout.strip()!r}, stderr={drag_res.stderr.strip()!r}"
+        )
+
+        time.sleep(0.8)
+        dialog_clicked = handle_confirmation_dialog(out_dir, tag, idx)
+        if dialog_clicked:
+            diag_log.append(f"Attempt {idx}: clicked confirmation dialog button {dialog_clicked!r}")
+
+        new_widget_holder: dict = {}
+
+        def check_newly_bound():
+            aw = dumpsys_appwidget()
+            now_widgets = get_launcher_bound_widgets(aw, provider_substring)
+            added = [w for w in now_widgets if w["id"] not in before_ids]
+            if added:
+                new_widget_holder["aw"] = aw
+                new_widget_holder["widgets"] = now_widgets
+                new_widget_holder["added"] = added
+                return added
+            return None
+
+        added_list = wait_for(check_newly_bound, timeout_s=6.0, interval_s=0.5)
+        after_aw = new_widget_holder.get("aw") or dumpsys_appwidget()
+        (out_dir / f"appwidget-place-{tag}-a{idx}-after.txt").write_text(after_aw, encoding="utf-8")
+        after_widgets = get_launcher_bound_widgets(after_aw, provider_substring)
+        diag_log.append(f"Attempt {idx} bound launcher widgets after: {after_widgets}")
+
+        if added_list:
+            home_after = go_home_ready(out_dir, f"ui-ws-after-{tag}-a{idx}.xml", page=target_page)
+            screencap(out_dir, f"ws-after-{tag}-a{idx}.png")
+            ws_widgets = collect_workspace_widgets(home_after)
+            diag_log.append(f"Attempt {idx} workspace AppWidgetHostView nodes: {ws_widgets}")
+            if ws_widgets or has_text(home_after, "Nothing playing") or has_text(home_after, "Tap to open Monochrome"):
+                return True, {
+                    "added": added_list,
+                    "after_widgets": after_widgets,
+                    "ws_widgets": ws_widgets,
+                    "drop": cand,
+                    "preview": cell_info,
+                    "dialog": dialog_clicked,
+                }
+            diag_log.append(f"Attempt {idx}: bound in AppWidgetService ({added_list}) but workspace XML missing widget node")
+
+        screencap(out_dir, f"picker-{tag}-a{idx}-fail.png")
+
+    return False, {"before_widgets": before_widgets}
 
 
 def push_file_run_as(local_path: Path, rel_app_path: str) -> bool:
@@ -368,16 +833,21 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[tuple[str, str, str]] = []
+    placement_diag: list[str] = []
 
     def record(name: str, status: str, detail: str) -> None:
         results.append((name, status, detail))
         print(f"[{status}] {name}: {detail}")
 
-    # Emulator environment diagnostics
+    # Emulator environment diagnostics + verify `input draganddrop` CLI support
     emu_info = []
     for prop in ("ro.build.version.sdk", "ro.build.version.release", "ro.product.cpu.abi", "ro.product.cpu.abilist", "ro.kernel.qemu"):
         val = adb(["shell", "getprop", prop]).stdout.strip()
         emu_info.append(f"{prop}={val}")
+    input_help = adb(["shell", "input"]).stderr + "\n" + adb(["shell", "input"]).stdout
+    draganddrop_supported = "draganddrop" in input_help
+    emu_info.append(f"input_draganddrop_supported={draganddrop_supported}")
+    placement_diag.append(f"Emulator input draganddrop supported: {draganddrop_supported}")
     (out_dir / "emulator-info.txt").write_text("\n".join(emu_info) + "\n", encoding="utf-8")
 
     # Dismiss keyguard & clear logcat
@@ -394,6 +864,7 @@ def main() -> int:
     )
     if inst.returncode != 0 or "Success" not in inst.stdout:
         record("APK installation", "FAIL", f"adb install failed (exit={inst.returncode}): {(inst.stderr or inst.stdout).strip()}")
+        (out_dir / "placement-diagnostics.txt").write_text("\n".join(placement_diag) + "\n", encoding="utf-8")
         (out_dir / "logcat.txt").write_text(adb(["logcat", "-d"]).stdout, encoding="utf-8")
         (out_dir / "validation-summary.md").write_text(
             "\n".join(f"- **{s}** `{n}`: {d}" for n, s, d in results) + "\n", encoding="utf-8"
@@ -426,24 +897,46 @@ def main() -> int:
     else:
         record("Widget provider discovery", "FAIL", f"wide={has_wide_prov}, compact={has_compact_prov}")
 
-    # 4. Add 4x2 and 2x2 widgets in Launcher3
-    adb(["shell", "input", "keyevent", "KEYCODE_HOME"])
-    wide_added = add_widget_from_picker(out_dir, "Now Playing", "NowPlayingWideWidgetProvider", 540, 520, "wide")
-    compact_added = add_widget_from_picker(out_dir, "Now Playing Artwork", "NowPlayingCompactWidgetProvider", 540, 1280, "compact")
+    # 4. Add 4x2 and 2x2 widgets in Launcher3 using hierarchy-derived coordinates and `widget_preview_container`
+    wide_added, wide_info = add_widget_from_picker(
+        out_dir,
+        "Now Playing",
+        "NowPlayingWideWidgetProvider",
+        span_cols=4,
+        span_rows=2,
+        preferred_points=[(540, 780)],
+        tag="wide",
+        diag_log=placement_diag,
+    )
+    compact_added, compact_info = add_widget_from_picker(
+        out_dir,
+        "Now Playing Artwork",
+        "NowPlayingCompactWidgetProvider",
+        span_cols=2,
+        span_rows=2,
+        preferred_points=[(540, 1320)],
+        tag="compact",
+        diag_log=placement_diag,
+    )
     go_home_ready(out_dir, "ui-home-placeholder.xml")
     aw_bound = dumpsys_appwidget()
     (out_dir / "appwidget-bound.txt").write_text(aw_bound, encoding="utf-8")
-    wide_cnt, compact_cnt = count_bound_providers(aw_bound)
+    bound_ids = get_bound_widget_ids(aw_bound)
+    wide_cnt, compact_cnt = len(bound_ids["wide"]), len(bound_ids["compact"])
     screencap(out_dir, "03-widgets-placeholder.png")
 
-    if wide_added and compact_added:
-        record("Launcher3 widget placement", "PASS", f"Bound both 4x2 ({wide_cnt} refs) and 2x2 ({compact_cnt} refs) on Home screen")
+    if wide_added and compact_added and wide_cnt >= 1 and compact_cnt >= 1:
+        record(
+            "Launcher3 widget placement",
+            "PASS",
+            f"Bound wide ids={bound_ids['wide']} and compact ids={bound_ids['compact']} on Home screen",
+        )
         record("Placeholder widget rendering", "PASS", "Captured both widgets on Launcher3 before fixture injection")
     else:
         record(
             "Launcher3 widget placement",
             "FAIL",
-            f"wide_added={wide_added}, compact_added={compact_added}; see ui-picker XMLs and appwidget-bound.txt",
+            f"wide_added={wide_added} (ids={bound_ids['wide']}), compact_added={compact_added} (ids={bound_ids['compact']}); see placement-diagnostics.txt",
         )
         record("Placeholder widget rendering", "NOT TESTED", "Skipped because widget placement failed")
 
@@ -569,26 +1062,68 @@ def main() -> int:
             f"pid_post_force={pid_post_force}, visible={force_root is not None}",
         )
 
-        # Widget removal test via Launcher3 drag-to-Remove if node found on workspace
+        # Widget removal & re-addition test via Launcher3 drag-to-Remove
         home_ui = dump_ui(out_dir, "ui-before-remove.xml")
-        target_node = find_node(home_ui, text="Missing Cover Track")
-        if target_node is not None:
-            tx, ty = center(target_node[1])
-            adb(["shell", "input", "swipe", str(tx), str(ty), "540", "170", "1200"])
+        ws_widgets = collect_workspace_widgets(home_ui)
+        target_bounds = ws_widgets[0]["bounds"] if ws_widgets else None
+        if target_bounds is None:
+            target_node = find_node(home_ui, text="Missing Cover Track")
+            target_bounds = target_node[1] if target_node else None
+
+        if target_bounds is not None:
+            tx, ty = center(target_bounds)
+            # Drag widget onto top Launcher3 Remove drop zone.
+            adb(["shell", "input", "draganddrop", str(tx), str(ty), "540", "170", "1500"])
             wait_for(lambda: dump_ui(out_dir, "ui-after-remove.xml"), timeout_s=4.0)
             after_aw = dumpsys_appwidget()
             (out_dir / "appwidget-after-remove.txt").write_text(after_aw, encoding="utf-8")
-            after_w, after_c = count_bound_providers(after_aw)
+            after_ids = get_bound_widget_ids(after_aw)
+            after_w, after_c = len(after_ids["wide"]), len(after_ids["compact"])
             screencap(out_dir, "10-after-removal.png")
             removed = (after_w < wide_cnt) or (after_c < compact_cnt)
-            record(
-                "Launcher3 widget removal",
-                "PASS" if removed else "NOT TESTED",
-                f"before(wide={wide_cnt},compact={compact_cnt}) -> after(wide={after_w},compact={after_c})",
-            )
+            if removed:
+                # Verify re-addition of removed widget size.
+                if after_w < wide_cnt:
+                    readd_ok, readd_info = add_widget_from_picker(
+                        out_dir,
+                        "Now Playing",
+                        "NowPlayingWideWidgetProvider",
+                        span_cols=4,
+                        span_rows=2,
+                        preferred_points=[(540, 780)],
+                        tag="wide-readd",
+                        diag_log=placement_diag,
+                    )
+                else:
+                    readd_ok, readd_info = add_widget_from_picker(
+                        out_dir,
+                        "Now Playing Artwork",
+                        "NowPlayingCompactWidgetProvider",
+                        span_cols=2,
+                        span_rows=2,
+                        preferred_points=[(540, 1320)],
+                        tag="compact-readd",
+                        diag_log=placement_diag,
+                    )
+                go_home_ready(out_dir, "ui-after-readd.xml")
+                screencap(out_dir, "11-after-readdition.png")
+                readd_aw = dumpsys_appwidget()
+                (out_dir / "appwidget-after-readd.txt").write_text(readd_aw, encoding="utf-8")
+                readd_ids = get_bound_widget_ids(readd_aw)
+                record(
+                    "Launcher3 widget removal & re-addition",
+                    "PASS" if readd_ok else "FAIL",
+                    f"before={bound_ids} -> after_remove={after_ids} -> after_readd={readd_ids}",
+                )
+            else:
+                record(
+                    "Launcher3 widget removal & re-addition",
+                    "NOT TESTED",
+                    f"Drag-to-Remove did not reduce bound IDs: before={bound_ids} after={after_ids}",
+                )
         else:
-            record("Launcher3 widget removal", "NOT TESTED", "Could not locate widget bounds for drag-to-remove")
-        record("Widget resize gesture", "NOT TESTED", "Not automated cleanly in Launcher3 picker harness; manual/Step 4 device check")
+            record("Launcher3 widget removal & re-addition", "NOT TESTED", "Could not locate widget bounds for drag-to-remove")
+        record("Widget resize gesture", "NOT TESTED", "Not automated cleanly in Launcher3 harness")
     else:
         for name in (
             "Dark vibrant artwork fixture",
@@ -597,12 +1132,13 @@ def main() -> int:
             "Missing artwork fallback fixture",
             "Ordinary process death recreation",
             "Force-stop & relaunch recovery",
-            "Launcher3 widget removal",
+            "Launcher3 widget removal & re-addition",
             "Widget resize gesture",
         ):
             record(name, "NOT TESTED", "Blocked because Launcher3 widget placement failed")
 
     # Collect final diagnostics
+    (out_dir / "placement-diagnostics.txt").write_text("\n".join(placement_diag) + "\n", encoding="utf-8")
     (out_dir / "appwidget-final.txt").write_text(dumpsys_appwidget(), encoding="utf-8")
     full_log = adb(["logcat", "-d"]).stdout
     (out_dir / "logcat.txt").write_text(full_log, encoding="utf-8")
@@ -630,7 +1166,10 @@ def main() -> int:
         with open(step_summary, "a", encoding="utf-8") as fh:
             fh.write(summary_text)
 
-    critical_failed = any(s == "FAIL" and n in ("APK installation", "App launch & startup", "Widget provider discovery", "Launcher3 widget placement") for n, s, _ in results)
+    critical_failed = any(
+        s == "FAIL" and n in ("APK installation", "App launch & startup", "Widget provider discovery", "Launcher3 widget placement")
+        for n, s, _ in results
+    )
     return 1 if critical_failed else 0
 
 
