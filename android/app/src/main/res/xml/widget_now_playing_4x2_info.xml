@@ -6,7 +6,7 @@
     android:minResizeHeight="96dp"
     android:minResizeWidth="220dp"
     android:minWidth="250dp"
-    android:previewLayout="@layout/widget_now_playing_4x2"
+    android:previewLayout="@layout/widget_now_playing_wide_regular"
     android:resizeMode="horizontal|vertical"
     android:targetCellHeight="1"
     android:targetCellWidth="4"
