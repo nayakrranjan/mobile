@@ -2896,6 +2896,8 @@
     <string name="widget_nothing_playing">Nothing playing</string>
     <!-- Subtitle shown on the home-screen widget when no track is loaded. -->
     <string name="widget_tap_to_open">Tap to open Monochrome</string>
+    <!-- Compact subtitle shown on the 2x2 home-screen widget when no track is loaded. -->
+    <string name="widget_tap_to_open_compact">Tap to open</string>
     <!-- Content description for the album artwork on the home-screen widget. -->
     <string name="widget_artwork_description">Album artwork</string>
 </resources>

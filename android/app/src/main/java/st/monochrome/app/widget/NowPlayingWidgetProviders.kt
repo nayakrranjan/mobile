@@ -32,7 +32,7 @@ abstract class BaseNowPlayingWidgetProvider(
         newOptions: Bundle?,
     ) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
-        resolveHost(context)?.onOptionsChanged(size, appWidgetId)
+        resolveHost(context)?.onOptionsChanged(size, appWidgetId, newOptions)
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {

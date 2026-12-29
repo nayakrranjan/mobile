@@ -2,11 +2,15 @@ package st.monochrome.app.widget
 
 import android.app.Application
 import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
+import android.os.Bundle
 import android.text.TextUtils
 import android.view.View
 import android.view.ViewGroup
@@ -171,6 +175,141 @@ class WidgetRendererTest {
         assertEquals(View.VISIBLE, root.findViewById<ImageView>(R.id.widget_artwork_fallback).visibility)
         assertEquals("Offline Song", root.findViewById<TextView>(R.id.widget_title).text.toString())
         assertEquals(context.getString(R.string.common_unknown_artist), root.findViewById<TextView>(R.id.widget_artist).text.toString())
+
+        val emptyCompactRoot = inflateAndMeasure(
+            context,
+            WidgetRenderer.render(
+                context = context,
+                size = WidgetSize.SIZE_2X2,
+                state = WidgetDisplayState.EMPTY,
+                artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+            ),
+            widthDp = 137,
+            heightDp = 132,
+        )
+        assertEquals(context.getString(R.string.widget_nothing_playing), emptyCompactRoot.findViewById<TextView>(R.id.widget_title).text.toString())
+        assertEquals(context.getString(R.string.widget_tap_to_open_compact), emptyCompactRoot.findViewById<TextView>(R.id.widget_artist).text.toString())
+    }
+
+    @Test
+    fun selectsResponsiveWideLayoutsAndRendersBorderlessBackground() {
+        val compactOptions = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 220)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110)
+        }
+        val fourByOneOptions = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 295)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 132)
+        }
+        val fourByTwoOptions = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 295)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 267)
+        }
+
+        assertEquals(R.layout.widget_now_playing_4x2, WidgetRenderer.selectWideLayout(null))
+        assertEquals(R.layout.widget_now_playing_4x2, WidgetRenderer.selectWideLayout(compactOptions))
+        assertEquals(R.layout.widget_now_playing_wide_regular, WidgetRenderer.selectWideLayout(fourByOneOptions))
+        assertEquals(R.layout.widget_now_playing_wide_regular, WidgetRenderer.selectWideLayout(fourByTwoOptions))
+
+        val palette = WidgetPaletteGenerator.fromSwatches(
+            SwatchCandidates(dominant = 0xFF281C3A.toInt(), vibrant = 0xFFD94F3D.toInt()),
+        )
+        val activeState = WidgetDisplayState(
+            trackId = "resp-1",
+            title = "Show Out",
+            artist = "Kid Cudi",
+            isPlaying = true,
+            isLiked = false,
+            hasPrevious = true,
+            hasNext = true,
+            source = WidgetPlaybackSource.LOCAL,
+        )
+
+        // Regular wide variant uses 92dp artwork + 48dp controls + 36dp heart at 4x1 and 4x2 sizes.
+        val regular4x1Root = inflateAndMeasure(
+            context,
+            WidgetRenderer.renderResponsive(
+                context = context,
+                size = WidgetSize.SIZE_4X2,
+                state = activeState,
+                artwork = WidgetArtworkResult(null, palette),
+                options = fourByOneOptions,
+            ),
+            widthDp = 295,
+            heightDp = 132,
+        )
+        val density = context.resources.displayMetrics.density
+        assertEquals((92 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_artwork_frame).height)
+        assertEquals((48 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_btn_play_pause).height)
+        assertTrue(regular4x1Root.findViewById<View>(R.id.widget_btn_play_pause).width >= (48 * density).toInt())
+        assertEquals((36 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_btn_like).height)
+
+        // Orientation-aware selection on API 26-30: portrait uses maxHeight (when present) and minWidth,
+        // while landscape uses minHeight and maxWidth.
+        val orientationOptions = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 295)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 420)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 98)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 132)
+        }
+        assertEquals(R.layout.widget_now_playing_wide_regular, WidgetRenderer.selectWideLayout(orientationOptions, isLandscape = false))
+        assertEquals(R.layout.widget_now_playing_4x2, WidgetRenderer.selectWideLayout(orientationOptions, isLandscape = true))
+
+        // Borderless gradient background must not stroke outer perimeter with borderArgb.
+        val bgBitmap = (regular4x1Root.findViewById<ImageView>(R.id.widget_bg).drawable as BitmapDrawable).bitmap
+        val topCenterPixel = bgBitmap.getPixel(bgBitmap.width / 2, 0)
+        val innerTopPixel = bgBitmap.getPixel(bgBitmap.width / 2, 3)
+        assertTrue(
+            "Top edge pixel must not carry bright border stroke (top=#${Integer.toHexString(topCenterPixel)}, inner=#${Integer.toHexString(innerTopPixel)})",
+            kotlin.math.abs(Color.red(topCenterPixel) - Color.red(innerTopPixel)) <= 6 &&
+                kotlin.math.abs(Color.green(topCenterPixel) - Color.green(innerTopPixel)) <= 6 &&
+                kotlin.math.abs(Color.blue(topCenterPixel) - Color.blue(innerTopPixel)) <= 6,
+        )
+
+        assertWideLayoutInvariants(
+            targetContext = context,
+            widthDp = 295,
+            heightDp = 132,
+            verifyMetadataContainment = false,
+            options = fourByOneOptions,
+        )
+        assertWideLayoutInvariants(
+            targetContext = context,
+            widthDp = 295,
+            heightDp = 267,
+            verifyMetadataContainment = false,
+            options = fourByTwoOptions,
+        )
+    }
+
+    @Test
+    fun compactLayoutFitsAcrossMinimumAndGridCellDimensions() {
+        val artwork = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+        val state = WidgetDisplayState(
+            trackId = "cmp-1",
+            title = "Missing Cover Track",
+            artist = "Independent Artist Name",
+            isPlaying = false,
+            source = WidgetPlaybackSource.LOCAL,
+        )
+        for ((w, h) in listOf(110 to 110, 137 to 132, 137 to 267)) {
+            val root = inflateAndMeasure(
+                context,
+                WidgetRenderer.renderResponsive(
+                    context = context,
+                    size = WidgetSize.SIZE_2X2,
+                    state = state,
+                    artwork = WidgetArtworkResult(artwork, WidgetPaletteGenerator.DEFAULT),
+                ),
+                widthDp = w,
+                heightDp = h,
+            )
+            val card = root.findViewById<View>(R.id.widget_root)
+            val artist = root.findViewById<TextView>(R.id.widget_artist)
+            val title = root.findViewById<TextView>(R.id.widget_title)
+            assertTrue("Title collapsed at ${w}x${h}dp", title.height > 0 && title.width > 0)
+            assertTrue("Artist clipped below card at ${w}x${h}dp", bounds(root, artist).bottom <= bounds(root, card).bottom)
+        }
     }
 
     @Test
@@ -270,6 +409,7 @@ class WidgetRendererTest {
             widthDp: Int,
             heightDp: Int,
             verifyMetadataContainment: Boolean,
+            options: Bundle? = null,
         ) {
             val artwork = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
             val palette = WidgetPaletteGenerator.fromSwatches(
@@ -287,12 +427,22 @@ class WidgetRendererTest {
                 source = WidgetPlaybackSource.LOCAL,
             )
 
-            val remoteViews = WidgetRenderer.render(
-                context = targetContext,
-                size = WidgetSize.SIZE_4X2,
-                state = state,
-                artwork = WidgetArtworkResult(artwork, palette),
-            )
+            val remoteViews = if (options != null) {
+                WidgetRenderer.renderResponsive(
+                    context = targetContext,
+                    size = WidgetSize.SIZE_4X2,
+                    state = state,
+                    artwork = WidgetArtworkResult(artwork, palette),
+                    options = options,
+                )
+            } else {
+                WidgetRenderer.render(
+                    context = targetContext,
+                    size = WidgetSize.SIZE_4X2,
+                    state = state,
+                    artwork = WidgetArtworkResult(artwork, palette),
+                )
+            }
 
             val root = inflateAndMeasure(targetContext, remoteViews, widthDp, heightDp)
             val inflated = root.getChildAt(0)

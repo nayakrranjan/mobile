@@ -584,6 +584,119 @@ class NowPlayingWidgetProviderTest {
         observer.release()
     }
 
+    @Test
+    fun providerMetadataDefaultsToOneRowHeightWhilePreservingResizeBounds() {
+        val wideInfo = AppWidgetManager.getInstance(context)
+            .getInstalledProvidersForPackage(context.packageName, null)
+            .firstOrNull { it.provider == wideComponent() }
+        val compactInfo = AppWidgetManager.getInstance(context)
+            .getInstalledProvidersForPackage(context.packageName, null)
+            .firstOrNull { it.provider == compactComponent() }
+
+        // Parse XML directly too so attributes work consistently across SDK 26 and SDK 34.
+        fun parseTargetCellAttrs(xmlResId: Int): Map<String, String> {
+            val attrs = mutableMapOf<String, String>()
+            val parser = context.resources.getXml(xmlResId)
+            var event = parser.eventType
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (event == org.xmlpull.v1.XmlPullParser.START_TAG && parser.name == "appwidget-provider") {
+                    for (i in 0 until parser.attributeCount) {
+                        attrs[parser.getAttributeName(i)] = parser.getAttributeValue(i)
+                    }
+                }
+                event = parser.next()
+            }
+            parser.close()
+            return attrs
+        }
+
+        val wideAttrs = parseTargetCellAttrs(R.xml.widget_now_playing_4x2_info)
+        val compactAttrs = parseTargetCellAttrs(R.xml.widget_now_playing_2x2_info)
+        assertEquals("4", wideAttrs["targetCellWidth"])
+        assertEquals("1", wideAttrs["targetCellHeight"])
+        assertEquals("2", compactAttrs["targetCellWidth"])
+        assertEquals("1", compactAttrs["targetCellHeight"])
+
+        if (wideInfo != null && compactInfo != null) {
+            assertEquals(R.layout.widget_now_playing_4x2, wideInfo.initialLayout)
+            assertEquals(R.layout.widget_now_playing_2x2, compactInfo.initialLayout)
+        }
+    }
+
+    @Test
+    fun rendersMultipleDifferentlySizedWideInstancesIndependently() {
+        val observer = createObserver()
+        val idsByComponent = mutableMapOf(
+            wideComponent() to intArrayOf(301, 302),
+            compactComponent() to intArrayOf(),
+        )
+        val optionsByWidgetId = mapOf(
+            301 to Bundle().apply {
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 220)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110)
+            },
+            302 to Bundle().apply {
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 295)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 132)
+            },
+        )
+        val deliveredViews = mutableMapOf<Int, android.widget.RemoteViews>()
+        val host = WidgetHost(
+            context = context,
+            observer = observer,
+            wideComponent = wideComponent(),
+            compactComponent = compactComponent(),
+            widgetIdsLookup = { idsByComponent[it] ?: IntArray(0) },
+            widgetUpdater = { id, views -> deliveredViews[id] = views },
+            remoteViewsRenderer = null,
+            widgetOptionsLookup = { optionsByWidgetId[it] },
+        )
+
+        remoteFlow.value = RemotePlaybackSnapshot(
+            WidgetTrackSnapshot("t1", null, "Show Out", "Kid Cudi", null, isPlaying = true, hasPrevious = true, hasNext = true),
+        )
+        host.onUpdate(WidgetSize.SIZE_4X2, intArrayOf(301, 302))
+        pumpMain()
+
+        val view301 = deliveredViews[301]
+        val view302 = deliveredViews[302]
+        assertNotNull(view301)
+        assertNotNull(view302)
+
+        val density = context.resources.displayMetrics.density
+        val parent301 = android.widget.FrameLayout(context)
+        val parent302 = android.widget.FrameLayout(context)
+        val inflated301 = view301!!.apply(context, parent301)
+        val inflated302 = view302!!.apply(context, parent302)
+
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+            assertEquals((84 * density).toInt(), inflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+            assertEquals((92 * density).toInt(), inflated302.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+        } else {
+            // API 31+ uses SizeF-backed RemoteViews carrying both compact and regular variants in a single RemoteViews.
+            assertEquals(R.layout.widget_now_playing_4x2, view301.layoutId)
+        }
+
+        // Resizing widget 301 via onAppWidgetOptionsChanged must deliver updated layout without stale cache
+        // and without starting PlaybackService.
+        val expandedOptions = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 295)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 132)
+        }
+        deliveredViews.clear()
+        host.onOptionsChanged(WidgetSize.SIZE_4X2, 301, expandedOptions)
+        pumpMain()
+        val updated301 = deliveredViews[301]
+        assertNotNull(updated301)
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+            val reInflated301 = updated301!!.apply(context, android.widget.FrameLayout(context))
+            assertEquals((92 * density).toInt(), reInflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+        }
+        assertNull("Widget updates must never start PlaybackService", Shadows.shadowOf(app).nextStartedService)
+
+        observer.release()
+    }
+
     private fun wideComponent() = ComponentName(context, NowPlayingWideWidgetProvider::class.java)
     private fun compactComponent() = ComponentName(context, NowPlayingCompactWidgetProvider::class.java)
 

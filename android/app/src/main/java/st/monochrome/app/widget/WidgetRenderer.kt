@@ -1,14 +1,19 @@
 package st.monochrome.app.widget
 
 import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
+import android.os.Bundle
 import android.util.LruCache
+import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
 import st.monochrome.app.R
@@ -50,6 +55,7 @@ internal data class WidgetStrings(
     val pauseLabel: String,
     val likeLabel: String,
     val unlikeLabel: String,
+    val tapToOpenCompact: String = tapToOpen,
 )
 
 internal object WidgetRenderSpecMapper {
@@ -71,7 +77,7 @@ internal object WidgetRenderSpecMapper {
             else -> state.title
         }
         val artist = when {
-            !active -> strings.tapToOpen
+            !active -> if (size == WidgetSize.SIZE_2X2) strings.tapToOpenCompact else strings.tapToOpen
             state.artist.isNullOrBlank() -> strings.unknownArtist
             else -> state.artist
         }
@@ -143,11 +149,13 @@ object WidgetRenderer {
         state: WidgetDisplayState,
         artwork: WidgetArtworkResult,
         actions: WidgetActionPendingIntents? = null,
+        layoutIdOverride: Int? = null,
     ): RemoteViews {
         val palette = if (state.isActive) artwork.palette else WidgetPaletteGenerator.DEFAULT
         val strings = WidgetStrings(
             nothingPlaying = context.getString(R.string.widget_nothing_playing),
             tapToOpen = context.getString(R.string.widget_tap_to_open),
+            tapToOpenCompact = context.getString(R.string.widget_tap_to_open_compact),
             unknownTrack = context.getString(R.string.playlist_import_unknown_track),
             unknownArtist = context.getString(R.string.common_unknown_artist),
             playLabel = context.getString(R.string.action_play),
@@ -163,7 +171,7 @@ object WidgetRenderer {
             strings = strings,
         )
 
-        val layoutId = when (size) {
+        val layoutId = layoutIdOverride ?: when (size) {
             WidgetSize.SIZE_4X2 -> R.layout.widget_now_playing_4x2
             WidgetSize.SIZE_2X2 -> R.layout.widget_now_playing_2x2
         }
@@ -184,6 +192,55 @@ object WidgetRenderer {
         return views
     }
 
+    /**
+     * Renders responsive widget layouts:
+     * - On API 31+ without explicit [options], returns a [SizeF]-keyed [RemoteViews] mapping so
+     *   supported launchers pick the best variant dynamically per widget instance.
+     * - On API 26-30 or when explicit [options] are supplied, selects a single variant using
+     *   AppWidgetManager size bounds.
+     */
+    fun renderResponsive(
+        context: Context,
+        size: WidgetSize,
+        state: WidgetDisplayState,
+        artwork: WidgetArtworkResult,
+        actions: WidgetActionPendingIntents? = null,
+        options: Bundle? = null,
+    ): RemoteViews {
+        if (size == WidgetSize.SIZE_2X2) {
+            return render(context, size, state, artwork, actions, R.layout.widget_now_playing_2x2)
+        }
+        if (options == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val compactMin = render(context, size, state, artwork, actions, R.layout.widget_now_playing_4x2)
+            val regular = render(context, size, state, artwork, actions, R.layout.widget_now_playing_wide_regular)
+            return RemoteViews(
+                mapOf(
+                    SizeF(WIDE_COMPACT_WIDTH_DP.toFloat(), WIDE_COMPACT_HEIGHT_DP.toFloat()) to compactMin,
+                    SizeF(WIDE_REGULAR_MIN_WIDTH_DP.toFloat(), WIDE_REGULAR_MIN_HEIGHT_DP.toFloat()) to regular,
+                ),
+            )
+        }
+        val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val layoutId = selectWideLayout(options, isLandscape)
+        return render(context, size, state, artwork, actions, layoutId)
+    }
+
+    internal fun selectWideLayout(options: Bundle?, isLandscape: Boolean = false): Int {
+        if (options == null) return R.layout.widget_now_playing_4x2
+        val minWidth = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
+        val maxWidth = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0)
+        val minHeight = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
+        val maxHeight = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
+        val effectiveWidth = if (isLandscape && maxWidth > 0) maxWidth else if (minWidth > 0) minWidth else maxWidth
+        val effectiveHeight = if (!isLandscape && maxHeight > 0) maxHeight else if (minHeight > 0) minHeight else maxHeight
+        val meetsWidth = effectiveWidth == 0 || effectiveWidth >= WIDE_REGULAR_MIN_WIDTH_DP
+        return if (meetsWidth && effectiveHeight >= WIDE_REGULAR_MIN_HEIGHT_DP) {
+            R.layout.widget_now_playing_wide_regular
+        } else {
+            R.layout.widget_now_playing_4x2
+        }
+    }
+
     private fun renderWide(
         views: RemoteViews,
         spec: WidgetRenderSpec,
@@ -191,14 +248,14 @@ object WidgetRenderer {
         artworkBitmap: Bitmap?,
         actions: WidgetActionPendingIntents?,
     ) {
+        val useOutlineClip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val bgBitmap = getOrCreateBackground(
-            key = "4x2:${palette.backgroundStartArgb}:${palette.backgroundEndArgb}:${palette.borderArgb}",
-            width = BG_4X2_WIDTH_PX,
-            height = BG_4X2_HEIGHT_PX,
-            radius = CARD_RADIUS_4X2_PX,
+            key = "4x2:$useOutlineClip:${palette.backgroundStartArgb}:${palette.backgroundEndArgb}",
+            width = if (useOutlineClip) BG_OUTLINE_SIDE_PX else BG_4X2_WIDTH_PX,
+            height = if (useOutlineClip) BG_OUTLINE_SIDE_PX else BG_4X2_HEIGHT_PX,
+            radius = if (useOutlineClip) 0f else CARD_RADIUS_4X2_PX,
             startArgb = palette.backgroundStartArgb,
             endArgb = palette.backgroundEndArgb,
-            borderArgb = palette.borderArgb,
         )
         views.setImageViewBitmap(R.id.widget_bg, bgBitmap)
 
@@ -207,13 +264,12 @@ object WidgetRenderer {
             views.setViewVisibility(R.id.widget_artwork_fallback, View.GONE)
         } else {
             val placeholder = getOrCreateBackground(
-                key = "ph:${palette.placeholderBgArgb}",
+                key = "ph:$useOutlineClip:${palette.placeholderBgArgb}",
                 width = PLACEHOLDER_SIDE_PX,
                 height = PLACEHOLDER_SIDE_PX,
-                radius = ARTWORK_RADIUS_PX,
+                radius = if (useOutlineClip) 0f else ARTWORK_RADIUS_PX,
                 startArgb = palette.placeholderBgArgb,
                 endArgb = palette.placeholderBgArgb,
-                borderArgb = 0,
             )
             views.setImageViewBitmap(R.id.widget_artwork, placeholder)
             views.setInt(R.id.widget_artwork_fallback, "setColorFilter", palette.placeholderIconArgb)
@@ -266,14 +322,14 @@ object WidgetRenderer {
             views.setImageViewBitmap(R.id.widget_artwork, artworkBitmap)
             views.setViewVisibility(R.id.widget_artwork_fallback, View.GONE)
         } else {
+            val useOutlineClip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             val bgBitmap = getOrCreateBackground(
-                key = "2x2:${palette.backgroundStartArgb}:${palette.backgroundEndArgb}:${palette.borderArgb}",
-                width = BG_2X2_SIDE_PX,
-                height = BG_2X2_SIDE_PX,
-                radius = CARD_RADIUS_2X2_PX,
+                key = "2x2:$useOutlineClip:${palette.backgroundStartArgb}:${palette.backgroundEndArgb}",
+                width = if (useOutlineClip) BG_OUTLINE_SIDE_PX else BG_2X2_SIDE_PX,
+                height = if (useOutlineClip) BG_OUTLINE_SIDE_PX else BG_2X2_SIDE_PX,
+                radius = if (useOutlineClip) 0f else CARD_RADIUS_2X2_PX,
                 startArgb = palette.backgroundStartArgb,
                 endArgb = palette.backgroundEndArgb,
-                borderArgb = palette.borderArgb,
             )
             views.setViewVisibility(R.id.widget_bg, View.VISIBLE)
             views.setImageViewBitmap(R.id.widget_bg, bgBitmap)
@@ -290,7 +346,6 @@ object WidgetRenderer {
         radius: Float,
         startArgb: Int,
         endArgb: Int,
-        borderArgb: Int,
     ): Bitmap {
         backgroundCache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -299,25 +354,16 @@ object WidgetRenderer {
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(0f, 0f, width.toFloat(), height.toFloat(), startArgb, endArgb, Shader.TileMode.CLAMP)
         }
-        canvas.drawRoundRect(rect, radius, radius, fillPaint)
-        if (borderArgb != 0) {
-            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.5f
-                color = borderArgb
-            }
-            val inset = 0.75f
-            canvas.drawRoundRect(
-                RectF(inset, inset, width - inset, height - inset),
-                radius,
-                radius,
-                strokePaint,
-            )
+        if (radius > 0f) {
+            canvas.drawRoundRect(rect, radius, radius, fillPaint)
+        } else {
+            canvas.drawRect(rect, fillPaint)
         }
         backgroundCache.put(key, bitmap)
         return bitmap
     }
 
+    private const val BG_OUTLINE_SIDE_PX = 80
     private const val BG_4X2_WIDTH_PX = 240
     private const val BG_4X2_HEIGHT_PX = 120
     private const val BG_2X2_SIDE_PX = 200
@@ -325,4 +371,8 @@ object WidgetRenderer {
     private const val CARD_RADIUS_4X2_PX = 18f
     private const val CARD_RADIUS_2X2_PX = 20f
     private const val ARTWORK_RADIUS_PX = 12f
+    internal const val WIDE_COMPACT_WIDTH_DP = 220
+    internal const val WIDE_COMPACT_HEIGHT_DP = 110
+    internal const val WIDE_REGULAR_MIN_WIDTH_DP = 248
+    internal const val WIDE_REGULAR_MIN_HEIGHT_DP = 126
 }

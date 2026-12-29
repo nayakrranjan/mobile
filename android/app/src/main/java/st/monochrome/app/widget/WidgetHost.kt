@@ -3,6 +3,8 @@ package st.monochrome.app.widget
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.os.Build
+import android.os.Bundle
 import android.widget.RemoteViews
 
 /**
@@ -22,8 +24,9 @@ class WidgetHost internal constructor(
     private val widgetUpdater: (Int, RemoteViews) -> Unit = { widgetId, views ->
         AppWidgetManager.getInstance(context)?.updateAppWidget(widgetId, views)
     },
-    private val remoteViewsRenderer: (WidgetSize, WidgetDisplayState, WidgetArtworkResult) -> RemoteViews = { size, state, artwork ->
-        WidgetRenderer.render(context, size, state, artwork, actions = null)
+    private val remoteViewsRenderer: ((WidgetSize, WidgetDisplayState, WidgetArtworkResult) -> RemoteViews)? = null,
+    private val widgetOptionsLookup: (Int) -> Bundle? = { widgetId ->
+        AppWidgetManager.getInstance(context)?.getAppWidgetOptions(widgetId)
     },
 ) {
     constructor(context: Context, observer: WidgetPlaybackObserver) : this(
@@ -79,6 +82,14 @@ class WidgetHost internal constructor(
     }
 
     fun onUpdate(size: WidgetSize, appWidgetIds: IntArray) {
+        onUpdateInternal(size, appWidgetIds, explicitOptions = null)
+    }
+
+    fun onOptionsChanged(size: WidgetSize, appWidgetId: Int, newOptions: Bundle? = null) {
+        onUpdateInternal(size, intArrayOf(appWidgetId), explicitOptions = newOptions)
+    }
+
+    private fun onUpdateInternal(size: WidgetSize, appWidgetIds: IntArray, explicitOptions: Bundle?) {
         if (appWidgetIds.isEmpty()) {
             reconcilePresence()
             return
@@ -99,11 +110,8 @@ class WidgetHost internal constructor(
             rendered = toRender,
             expectedSeq = seq,
             isPlaceholder = authoritative == null,
+            explicitOptions = explicitOptions,
         )
-    }
-
-    fun onOptionsChanged(size: WidgetSize, appWidgetId: Int) {
-        onUpdate(size, intArrayOf(appWidgetId))
     }
 
     fun onRestored(size: WidgetSize, newWidgetIds: IntArray) {
@@ -156,6 +164,7 @@ class WidgetHost internal constructor(
         rendered: WidgetRenderedState,
         expectedSeq: Long,
         isPlaceholder: Boolean,
+        explicitOptions: Bundle? = null,
     ) {
         if (appWidgetIds.isEmpty()) return
         val shouldSkip = synchronized(stateLock) {
@@ -167,9 +176,16 @@ class WidgetHost internal constructor(
         }
         if (shouldSkip) return
 
-        val views = runCatching {
-            remoteViewsRenderer(size, rendered.displayState, rendered.artwork)
-        }.getOrNull() ?: return
+        val sharedViews: RemoteViews? = when {
+            remoteViewsRenderer != null -> runCatching {
+                remoteViewsRenderer.invoke(size, rendered.displayState, rendered.artwork)
+            }.getOrNull() ?: return
+            size == WidgetSize.SIZE_2X2 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> runCatching {
+                WidgetRenderer.renderResponsive(size = size, context = context, state = rendered.displayState, artwork = rendered.artwork)
+            }.getOrNull() ?: return
+            else -> null
+        }
+        val preApi31WideByLayout = if (sharedViews == null) HashMap<Int, RemoteViews>(2) else null
 
         synchronized(deliveryLock) {
             for (widgetId in appWidgetIds) {
@@ -182,6 +198,22 @@ class WidgetHost internal constructor(
                     }
                 }
                 if (superseded) return
+                val views = sharedViews ?: run {
+                    val isLandscape = context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                    val options = explicitOptions ?: runCatching { widgetOptionsLookup(widgetId) }.getOrNull()
+                    val layoutId = WidgetRenderer.selectWideLayout(options, isLandscape)
+                    preApi31WideByLayout?.getOrPut(layoutId) {
+                        runCatching {
+                            WidgetRenderer.renderResponsive(
+                                context = context,
+                                size = size,
+                                state = rendered.displayState,
+                                artwork = rendered.artwork,
+                                options = options,
+                            )
+                        }.getOrNull() ?: continue
+                    } ?: continue
+                }
                 // Isolate launcher/Binder failures per widget instance so remaining widgets still update.
                 val updated = runCatching { widgetUpdater(widgetId, views) }.isSuccess
                 if (updated && !isPlaceholder) {

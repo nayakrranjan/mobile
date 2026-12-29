@@ -33,7 +33,7 @@
             android:layout_marginBottom="18dp"
             android:importantForAccessibility="no"
             android:src="@drawable/widget_ic_music_note"
-            android:visibility="gone" />
+            android:visibility="visible" />
 
         <ImageView
             android:id="@+id/widget_scrim"
@@ -75,7 +75,7 @@
                 android:gravity="start"
                 android:includeFontPadding="false"
                 android:singleLine="true"
-                android:text="@string/widget_tap_to_open"
+                android:text="@string/widget_tap_to_open_compact"
                 android:textColor="#E0FFFFFF"
                 android:textSize="12sp" />
         </LinearLayout>

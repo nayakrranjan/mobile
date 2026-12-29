@@ -10,6 +10,7 @@ class WidgetRenderSpecTest {
     private val strings = WidgetStrings(
         nothingPlaying = "Nothing playing",
         tapToOpen = "Tap to open Monochrome",
+        tapToOpenCompact = "Tap to open",
         unknownTrack = "Unknown track",
         unknownArtist = "Unknown artist",
         playLabel = "Play",
@@ -161,5 +162,28 @@ class WidgetRenderSpecTest {
             assertTrue("2x2 title contrast $titleContrast < ${WidgetColorMath.MIN_TITLE_CONTRAST}", titleContrast >= WidgetColorMath.MIN_TITLE_CONTRAST)
             assertTrue("2x2 artist contrast $artistContrast < ${WidgetColorMath.MIN_ARTIST_CONTRAST}", artistContrast >= WidgetColorMath.MIN_ARTIST_CONTRAST)
         }
+    }
+
+    @Test
+    fun emptyStateUsesShortSubtitleForCompactAndFullSubtitleForWide() {
+        val compactSpec = WidgetRenderSpecMapper.map(
+            WidgetSize.SIZE_2X2,
+            WidgetDisplayState.EMPTY,
+            WidgetPaletteGenerator.DEFAULT,
+            hasArtworkBitmap = false,
+            strings = strings,
+        )
+        val wideSpec = WidgetRenderSpecMapper.map(
+            WidgetSize.SIZE_4X2,
+            WidgetDisplayState.EMPTY,
+            WidgetPaletteGenerator.DEFAULT,
+            hasArtworkBitmap = false,
+            strings = strings,
+        )
+
+        assertEquals("Nothing playing", compactSpec.title)
+        assertEquals("Tap to open", compactSpec.artist)
+        assertEquals("Nothing playing", wideSpec.title)
+        assertEquals("Tap to open Monochrome", wideSpec.artist)
     }
 }
