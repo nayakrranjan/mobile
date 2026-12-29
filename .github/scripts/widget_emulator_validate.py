@@ -1261,14 +1261,15 @@ def main() -> int:
     else:
         record("Widget provider discovery", "FAIL", f"wide={has_wide_prov}, compact={has_compact_prov}")
 
-    # 4. Place both 4x1 (targetCellHeight=1) and 2x1 (targetCellHeight=1) widgets on Home workspace
+    # 4. Place wide (targetCellHeight=1) on row 0 and compact (targetCellHeight=1) on row 2
+    # so both widgets have free adjacent space for expand/contract resize testing.
     wide_added, wide_info = add_widget_from_picker(
         out_dir,
         "Now Playing",
         "NowPlayingWideWidgetProvider",
         span_cols=4,
         span_rows=1,
-        preferred_points=[(540, 780)],
+        preferred_points=[(540, 720)],
         tag="wide",
         diag_log=placement_diag,
         capture_picker=True,
@@ -1293,8 +1294,17 @@ def main() -> int:
     ph_ws = collect_workspace_widgets(home_placeholder)
     wide_ws_box = next((w["bounds"] for w in ph_ws if classify_workspace_widget(w) == "wide"), None)
     compact_ws_box = next((w["bounds"] for w in ph_ws if classify_workspace_widget(w) == "compact"), None)
+    def fmt_dims(box: tuple[int, int, int, int] | None) -> str:
+        if not box:
+            return "none"
+        w_px, h_px = box[2] - box[0], box[3] - box[1]
+        w_dp, h_dp = round(w_px / 2.625, 1), round(h_px / 2.625, 1)
+        ratio = round(w_px / h_px, 2) if h_px else 0.0
+        return f"{box} ({w_px}x{h_px}px, ~{w_dp}x{h_dp}dp, ratio={ratio}:1)"
+
     aspect_diag.append(f"Initial bound IDs: {bound_ids}")
-    aspect_diag.append(f"Placeholder wide host bounds: {wide_ws_box}, compact host bounds: {compact_ws_box}")
+    aspect_diag.append(f"Placeholder wide host bounds: {fmt_dims(wide_ws_box)}")
+    aspect_diag.append(f"Placeholder compact host bounds: {fmt_dims(compact_ws_box)}")
     aspect_diag.append(f"Provider info in dumpsys:\n{initial_aw[:initial_aw.find('Widgets:')]}")
 
     # Sample background gradient area inside wide card (right of artwork x0+290 .. x1-30, y0+30 .. y0+150)
@@ -1316,7 +1326,7 @@ def main() -> int:
         record(
             "Placeholder widget rendering",
             "PASS",
-            f"wide={wide_ws_box}, compact={compact_ws_box}, bg_rgb={ph_bg_rgb}",
+            f"wide={fmt_dims(wide_ws_box)}, compact={fmt_dims(compact_ws_box)}, bg_rgb={ph_bg_rgb}",
         )
     else:
         record(
@@ -1541,83 +1551,129 @@ def main() -> int:
             required=False,
         )
 
-        # Verify actual vertical widget resizing (confirming same widget ID + bounds + options delta)
+        # Verify actual vertical widget resizing: expand AND contract, preserving same widget ID + bounds + options.
         def extract_widget_dumpsys_options(aw_text: str, widget_id: int) -> str:
-            for line in aw_text.splitlines():
-                if f"id={widget_id}" in line or f"appWidgetId={widget_id}" in line or f" {widget_id}:" in line:
-                    return line.strip()
+            lines = aw_text.splitlines()
+            for idx, line in enumerate(lines):
+                if f"id={widget_id}" in line or f"appWidgetId={widget_id}" in line or f"] id={widget_id}" in line:
+                    snippet = " | ".join(l.strip() for l in lines[idx : min(len(lines), idx + 5)])
+                    return snippet
             return "not_found"
 
-        def resize_widget_vertically(kind: str, tag: str, shot_name: str) -> tuple[bool, str]:
-            home_pre = go_home_ready(out_dir, f"ui-before-resize-{tag}.xml")
+        def attempt_single_resize(
+            kind: str,
+            tag: str,
+            step_label: str,
+            prefer_grow: bool,
+            shot_name: str,
+        ) -> tuple[bool, dict]:
+            home_pre = go_home_ready(out_dir, f"ui-before-resize-{tag}-{step_label}.xml")
             targets = [w for w in collect_workspace_widgets(home_pre) if classify_workspace_widget(w) == kind]
             if not targets:
-                return False, f"no {kind} widget on workspace"
+                return False, {"error": f"no {kind} widget on workspace"}
             aw_before = dumpsys_appwidget()
-            (out_dir / f"appwidget-before-resize-{tag}.txt").write_text(aw_before, encoding="utf-8")
+            (out_dir / f"appwidget-before-resize-{tag}-{step_label}.txt").write_text(aw_before, encoding="utf-8")
             ids_before = get_bound_widget_ids(aw_before)[kind]
             if not ids_before:
-                return False, f"no bound {kind} widget ID in AppWidgetService"
+                return False, {"error": f"no bound {kind} widget ID"}
             target_id = ids_before[0]
             opts_before = extract_widget_dumpsys_options(aw_before, target_id)
             before_b = targets[0]["bounds"]
             before_h = before_b[3] - before_b[1]
             rx, ry = center(before_b)
+
             adb(["shell", "input", "swipe", str(rx), str(ry), str(rx), str(ry), "1100"])
             time.sleep(0.6)
-            resize_ui = dump_ui(out_dir, f"ui-resize-handles-{tag}.xml")
+            resize_ui = dump_ui(out_dir, f"ui-resize-handles-{tag}-{step_label}.xml")
             bhandle = find_node(resize_ui, res_id_contains="widget_resize_bottom_handle")
             thandle = find_node(resize_ui, res_id_contains="widget_resize_top_handle")
-            for label, handle, delta_y in [
-                ("bottom_grow", bhandle, 480),
-                ("bottom_shrink", bhandle, -480),
-                ("top_grow", thandle, -480),
-            ]:
+            deltas = [
+                ("bottom_grow", bhandle, 400),
+                ("bottom_grow_far", bhandle, 520),
+                ("top_grow", thandle, -400),
+            ] if prefer_grow else [
+                ("bottom_shrink", bhandle, -400),
+                ("bottom_shrink_far", bhandle, -520),
+                ("top_shrink", thandle, 400),
+            ]
+            for label, handle, delta_y in deltas:
                 if handle is None:
                     continue
                 hx, hy = center(handle[1])
-                ty = max(220, min(2020, hy + delta_y))
+                ty = max(220, min(2035, hy + delta_y))
                 adb(["shell", "input", "draganddrop", str(hx), str(hy), str(hx), str(ty), "1600"])
                 time.sleep(0.7)
                 adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
-                after_ui = go_home_ready(out_dir, f"ui-after-resize-{tag}-{label}.xml")
+                after_ui = go_home_ready(out_dir, f"ui-after-resize-{tag}-{step_label}-{label}.xml")
                 aw_after = dumpsys_appwidget()
-                (out_dir / f"appwidget-after-resize-{tag}.txt").write_text(aw_after, encoding="utf-8")
+                (out_dir / f"appwidget-after-resize-{tag}-{step_label}.txt").write_text(aw_after, encoding="utf-8")
                 ids_after = get_bound_widget_ids(aw_after)[kind]
                 opts_after = extract_widget_dumpsys_options(aw_after, target_id)
                 after_targets = [w for w in collect_workspace_widgets(after_ui) if classify_workspace_widget(w) == kind]
                 if after_targets and ids_after == ids_before:
                     after_b = after_targets[0]["bounds"]
                     after_h = after_b[3] - after_b[1]
-                    if abs(after_h - before_h) >= 150:
+                    changed = (after_h - before_h >= 150) if prefer_grow else (before_h - after_h >= 150)
+                    if changed:
                         screencap(out_dir, shot_name)
-                        return True, (
-                            f"id={target_id} (preserved={ids_after}), {label}: bounds {before_b} (h={before_h}) -> "
-                            f"{after_b} (h={after_h}), opts_before={opts_before!r}, opts_after={opts_after!r}"
-                        )
-                # Re-summon handles before next attempt if height did not change
+                        return True, {
+                            "id": target_id,
+                            "ids_after": ids_after,
+                            "label": label,
+                            "before": before_b,
+                            "after": after_b,
+                            "before_dims": fmt_dims(before_b),
+                            "after_dims": fmt_dims(after_b),
+                            "opts_before": opts_before,
+                            "opts_after": opts_after,
+                        }
                 adb(["shell", "input", "swipe", str(rx), str(ry), str(rx), str(ry), "1100"])
                 time.sleep(0.5)
-                next_ui = dump_ui(out_dir, f"ui-resize-retry-{tag}-{label}.xml")
+                next_ui = dump_ui(out_dir, f"ui-resize-retry-{tag}-{step_label}-{label}.xml")
                 bhandle = find_node(next_ui, res_id_contains="widget_resize_bottom_handle")
                 thandle = find_node(next_ui, res_id_contains="widget_resize_top_handle")
             adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
             screencap(out_dir, shot_name)
-            return False, f"id={target_id}: no handle drag changed height >=150px from {before_b}"
+            return False, {"id": target_id, "before": before_b, "opts_before": opts_before, "error": "bounds unchanged"}
+
+        def resize_widget_roundtrip(kind: str, tag: str, shot_a: str, shot_b: str) -> tuple[bool, str]:
+            home_init = go_home_ready(out_dir, f"ui-resize-init-{tag}.xml")
+            targets_init = [w for w in collect_workspace_widgets(home_init) if classify_workspace_widget(w) == kind]
+            if not targets_init:
+                return False, f"no {kind} widget found"
+            init_h = targets_init[0]["bounds"][3] - targets_init[0]["bounds"][1]
+            # If widget started at ~1 row (<520px), expand first then contract; if ~2 rows, contract first then expand.
+            first_grow = init_h < 520
+            ok1, info1 = attempt_single_resize(kind, tag, "phase1", prefer_grow=first_grow, shot_name=shot_a)
+            if not ok1:
+                return False, f"phase1({'expand' if first_grow else 'contract'}) failed: {info1}"
+            ok2, info2 = attempt_single_resize(kind, tag, "phase2", prefer_grow=not first_grow, shot_name=shot_b)
+            same_id = info1["id"] == info2.get("id") and info1["ids_after"] == info2.get("ids_after")
+            summary = (
+                f"id={info1['id']} preserved={same_id}; "
+                f"step1({info1['label']}): {info1['before_dims']} -> {info1['after_dims']}; "
+                f"step2({info2.get('label', 'fail')}): {info2.get('before_dims', info2.get('before'))} -> {info2.get('after_dims', info2.get('error'))}; "
+                f"opts0={info1['opts_before']}; opts1={info1['opts_after']}; opts2={info2.get('opts_after')}"
+            )
+            return (ok1 and ok2 and same_id), summary
 
         wide_resize_ok, wide_resize_detail = False, "not run"
         compact_resize_ok, compact_resize_detail = False, "not run"
         try:
-            wide_resize_ok, wide_resize_detail = resize_widget_vertically("wide", "wide", "12-after-resize-wide.png")
-            compact_resize_ok, compact_resize_detail = resize_widget_vertically("compact", "compact", "12b-after-resize-compact.png")
-            aspect_diag.append(f"Wide resize result: ok={wide_resize_ok} ({wide_resize_detail})")
-            aspect_diag.append(f"Compact resize result: ok={compact_resize_ok} ({compact_resize_detail})")
+            wide_resize_ok, wide_resize_detail = resize_widget_roundtrip(
+                "wide", "wide", "12-after-resize-wide-expanded.png", "12b-after-resize-wide-contracted.png"
+            )
+            compact_resize_ok, compact_resize_detail = resize_widget_roundtrip(
+                "compact", "compact", "12c-after-resize-compact-expanded.png", "12d-after-resize-compact-contracted.png"
+            )
+            aspect_diag.append(f"Wide resize roundtrip: ok={wide_resize_ok} ({wide_resize_detail})")
+            aspect_diag.append(f"Compact resize roundtrip: ok={compact_resize_ok} ({compact_resize_detail})")
         except Exception as exc:
             wide_resize_detail = f"exception: {exc}"
             aspect_diag.append(f"Optional resize exception: {exc}")
         record(
-            "Widget resizing (same widget ID + bounds + options)",
-            "PASS" if (wide_resize_ok and compact_resize_ok) else "NOT TESTED",
+            "Widget resizing (expand + contract, same ID + options)",
+            "PASS" if (wide_resize_ok and compact_resize_ok) else "FAIL",
             f"wide={wide_resize_detail}; compact={compact_resize_detail}",
             required=False,
         )
