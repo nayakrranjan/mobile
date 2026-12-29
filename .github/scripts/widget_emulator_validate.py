@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import time
+import wave
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
@@ -111,6 +113,22 @@ def make_bright_png(path: Path) -> None:
         return r, g, b
 
     write_png(path, 240, 240, pixel)
+
+
+def make_tone_wav(path: Path, duration_s: int = 15, freq_hz: float = 440.0) -> None:
+    """Generates a deterministic mono 16-bit 44.1kHz PCM WAV audio fixture."""
+    sample_rate = 44100
+    total_frames = sample_rate * duration_s
+    amp = 8000
+    frames = bytearray()
+    for i in range(total_frames):
+        val = int(amp * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+        frames.extend(struct.pack("<h", val))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
 
 
 def png_region_mean_rgb(png_path: Path, box: tuple[int, int, int, int]) -> tuple[float, float, float] | None:
@@ -1551,6 +1569,397 @@ def main() -> int:
             required=False,
         )
 
+        # Phase 4B Interactive Widget Validation:
+        # Inject deterministic offline WAV downloads + resume queue + artwork fixture, wake widget host
+        # without launching MainActivity, then exercise Play, Like, Next, Previous, Pause, and
+        # 2x2 widget -> MainActivity Now Playing navigation via real launcher taps.
+        phase4b_diag: list[str] = []
+        dark_uri = f"file:///data/user/0/{PKG}/cache/widget_fixture_dark.png"
+        bright_uri = f"file:///data/user/0/{PKG}/cache/widget_fixture_bright.png"
+        track1 = {
+            "id": "fx-play-1",
+            "title": "Dawn Chorus",
+            "artists": [{"id": "fx-art-1", "name": "Monochrome Synth"}],
+            "albumId": "fx-alb-1",
+            "albumTitle": "Emulator Fixtures",
+            "artwork": dark_uri,
+            "durationMs": 15000,
+            "playable": True,
+        }
+        track2 = {
+            "id": "fx-play-2",
+            "title": "Solar Flare",
+            "artists": [{"id": "fx-art-2", "name": "Vector Echo"}],
+            "albumId": "fx-alb-2",
+            "albumTitle": "Emulator Fixtures",
+            "artwork": bright_uri,
+            "durationMs": 15000,
+            "playable": True,
+        }
+        wav1_local = out_dir / "fx-play-1.wav"
+        wav2_local = out_dir / "fx-play-2.wav"
+        make_tone_wav(wav1_local, duration_s=15, freq_hz=440.0)
+        make_tone_wav(wav2_local, duration_s=15, freq_hz=523.25)
+        wav1_bytes = wav1_local.stat().st_size
+        wav2_bytes = wav2_local.stat().st_size
+
+        _, killed_4b = stop_app_process_cleanly(phase4b_diag)
+        run_as_exec("mkdir -p files/downloads && rm -f files/library.json files/resume.json files/downloads.json", timeout=20)
+        ok_w1 = push_file_run_as(wav1_local, "files/downloads/fx-play-1.wav", phase4b_diag)
+        ok_w2 = push_file_run_as(wav2_local, "files/downloads/fx-play-2.wav", phase4b_diag)
+        wav1_local.unlink(missing_ok=True)
+        wav2_local.unlink(missing_ok=True)
+
+        downloads_json = out_dir / "tmp_downloads.json"
+        downloads_json.write_text(
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "track": track1,
+                            "quality": "LOSSLESS",
+                            "state": "completed",
+                            "file": "fx-play-1.wav",
+                            "format": "wav",
+                            "lossless": True,
+                            "bytes": wav1_bytes,
+                            "total": wav1_bytes,
+                            "addedAt": 1,
+                            "completedAt": 2,
+                        },
+                        {
+                            "track": track2,
+                            "quality": "LOSSLESS",
+                            "state": "completed",
+                            "file": "fx-play-2.wav",
+                            "format": "wav",
+                            "lossless": True,
+                            "bytes": wav2_bytes,
+                            "total": wav2_bytes,
+                            "addedAt": 1,
+                            "completedAt": 2,
+                        },
+                    ],
+                    "settings": {"liked": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ok_dl = push_file_run_as(downloads_json, "files/downloads.json", phase4b_diag)
+        downloads_json.unlink(missing_ok=True)
+
+        resume_json = out_dir / "tmp_resume.json"
+        resume_json.write_text(
+            json.dumps(
+                {
+                    "tracks": [json.dumps(track1), json.dumps(track2)],
+                    "sources": ["Context", "Context"],
+                    "from": ["", ""],
+                    "index": 0,
+                    "position": 0,
+                    "shuffle": False,
+                    "repeat": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        ok_res = push_file_run_as(resume_json, "files/resume.json", phase4b_diag)
+        resume_json.unlink(missing_ok=True)
+
+        ok_snap_4b = inject_widget_snapshot(
+            out_dir,
+            {
+                "trackId": "fx-play-1",
+                "albumId": "fx-alb-1",
+                "title": "Dawn Chorus",
+                "artist": "Monochrome Synth",
+                "artworkUri": dark_uri,
+                "hasPrevious": False,
+                "hasNext": True,
+            },
+            cleared_by_empty=False,
+            diag_log=phase4b_diag,
+        )
+
+        def find_wide_control(root: ET.Element | None, res_id_suffix: str, desc_expected: str | None = None):
+            if root is None:
+                return None
+            wide_boxes = [w["bounds"] for w in collect_workspace_widgets(root) if classify_workspace_widget(w) == "wide"]
+            if not wide_boxes:
+                return None
+            wb = wide_boxes[0]
+            for node in root.iter("node"):
+                rid = node.attrib.get("resource-id", "")
+                cd = node.attrib.get("content-desc", "")
+                if not rid.endswith(res_id_suffix):
+                    continue
+                if desc_expected is not None and cd != desc_expected:
+                    continue
+                nb = parse_bounds(node.attrib.get("bounds", ""))
+                if nb is not None and nb[0] >= wb[0] and nb[1] >= wb[1] and nb[2] <= wb[2] and nb[3] <= wb[3]:
+                    return node, nb
+            return None
+
+        pid_4b = ""
+        if killed_4b and ok_w1 and ok_w2 and ok_dl and ok_res and ok_snap_4b:
+            pid_4b, _ = start_widget_host_process(out_dir, phase4b_diag)
+
+        go_home_ready(out_dir, "ui-4b-initial-home.xml")
+        ui_4b_ready = wait_for(
+            lambda: dump_ui(out_dir, "ui-4b-initial.xml")
+            if find_wide_control(dump_ui(out_dir, "ui-4b-poll.xml"), "widget_btn_play_pause", "Play") is not None
+            and find_wide_control(dump_ui(out_dir, "ui-4b-poll2.xml"), "widget_btn_like", "Like") is not None
+            else None,
+            timeout_s=18.0,
+            interval_s=0.7,
+        )
+        phase4b_setup_ok = bool(pid_4b and ui_4b_ready is not None)
+        record(
+            "Phase 4B offline audio fixture & cold resume",
+            "PASS" if phase4b_setup_ok else "FAIL",
+            f"killed={killed_4b}, wav=({ok_w1},{ok_w2}), dl={ok_dl}, resume={ok_res}, snap={ok_snap_4b}, pid={pid_4b}, ui_ready={ui_4b_ready is not None}",
+        )
+
+        if phase4b_setup_ok:
+            def parse_monochrome_media_state(media_text: str) -> tuple[str | None, int | None]:
+                lines = media_text.splitlines()
+                in_mono = False
+                for line in lines:
+                    if f"package={PKG}" in line or f" {PKG}/" in line:
+                        in_mono = True
+                    elif in_mono and ("package=" in line or "UserRecords" in line) and PKG not in line:
+                        in_mono = False
+                    if in_mono and "PlaybackState {" in line:
+                        sm = re.search(r"state=([A-Z_0-9()]+)", line)
+                        pm = re.search(r"position=(\d+)", line)
+                        st = sm.group(1) if sm else None
+                        pos = int(pm.group(1)) if pm else None
+                        return st, pos
+                return None, None
+
+            def sample_playback_state() -> tuple[str | None, int | None, str]:
+                dump = adb(["shell", "dumpsys", "media_session"], timeout=15).stdout
+                st, pos = parse_monochrome_media_state(dump)
+                return st, pos, dump
+
+            # 1. Tap Play while app UI is backgrounded (cold-start PlaybackService + FGS promotion)
+            play_btn = find_wide_control(ui_4b_ready, "widget_btn_play_pause", "Play")
+            if play_btn is not None:
+                px, py = center(play_btn[1])
+                adb(["shell", "input", "tap", str(px), str(py)], timeout=15)
+            ui_playing = wait_for(
+                lambda: (lambda r: r if find_wide_control(r, "widget_btn_play_pause", "Pause") is not None else None)(
+                    dump_ui(out_dir, "ui-4b-playing-poll.xml")
+                ),
+                timeout_s=15.0,
+                interval_s=0.6,
+            )
+            screencap(out_dir, "09c-phase4b-playing.png")
+            svc_dump = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+            play_st1, play_pos1, media_dump1 = sample_playback_state()
+            time.sleep(1.2)
+            play_st2, play_pos2, media_dump2 = sample_playback_state()
+            (out_dir / "phase4b-service-dump.txt").write_text(
+                svc_dump + "\n=== MEDIA_SESSION_1 ===\n" + media_dump1 + "\n=== MEDIA_SESSION_2 ===\n" + media_dump2,
+                encoding="utf-8",
+            )
+            pb_service_active = "PlaybackService" in svc_dump
+            is_playing_state = bool(play_st2 and ("PLAYING" in play_st2 or play_st2.startswith("3")))
+            pos_advanced = play_pos1 is not None and play_pos2 is not None and play_pos2 > play_pos1
+            play_ok = ui_playing is not None and pb_service_active and is_playing_state and pos_advanced
+            record(
+                "Phase 4B widget Play from background & FGS start",
+                "PASS" if play_ok else "FAIL",
+                f"pause_btn_visible={ui_playing is not None}, playback_service_active={pb_service_active}, "
+                f"media_state=({play_st1}->{play_st2}), pos=({play_pos1}->{play_pos2})",
+            )
+
+            # 2. Tap Heart (TOGGLE_LIKE) and verify Unlike icon + persisted library state
+            like_btn = find_wide_control(ui_playing or ui_4b_ready, "widget_btn_like", "Like")
+            if like_btn is not None:
+                lx, ly = center(like_btn[1])
+                adb(["shell", "input", "tap", str(lx), str(ly)], timeout=15)
+            ui_liked = wait_for(
+                lambda: (lambda r: r if find_wide_control(r, "widget_btn_like", "Unlike") is not None else None)(
+                    dump_ui(out_dir, "ui-4b-liked-poll.xml")
+                ),
+                timeout_s=12.0,
+                interval_s=0.6,
+            )
+            screencap(out_dir, "09d-phase4b-liked.png")
+
+            def check_liked_in_library() -> list[str] | None:
+                raw = run_as_exec("cat files/library.json", timeout=15).stdout.decode("utf-8", errors="replace").strip()
+                if not raw:
+                    return None
+                try:
+                    parsed_lib = json.loads(raw)
+                except json.JSONDecodeError:
+                    return None
+                liked_ids = [
+                    item.get("track", {}).get("id")
+                    for item in parsed_lib.get("liked", [])
+                    if isinstance(item, dict)
+                ]
+                return liked_ids if "fx-play-1" in liked_ids else None
+
+            persisted_liked_ids = wait_for(check_liked_in_library, timeout_s=6.0, interval_s=0.4)
+            like_persisted = persisted_liked_ids is not None
+            like_ok = ui_liked is not None and like_persisted
+            record(
+                "Phase 4B widget Favourite toggle",
+                "PASS" if like_ok else "FAIL",
+                f"unlike_desc_visible={ui_liked is not None}, persisted_liked_ids={persisted_liked_ids}",
+            )
+
+            # 3. Tap Next -> Track 2 ("Solar Flare") updates both wide & compact widgets
+            next_btn = find_wide_control(ui_liked or ui_playing or ui_4b_ready, "widget_btn_next")
+            if next_btn is not None:
+                nx, ny = center(next_btn[1])
+                adb(["shell", "input", "tap", str(nx), str(ny)], timeout=15)
+            ui_next = wait_for(
+                lambda: (lambda r: r if check_both_widgets_show_fixture(r, "Solar Flare", "Vector Echo")[0] else None)(
+                    dump_ui(out_dir, "ui-4b-next-poll.xml")
+                ),
+                timeout_s=15.0,
+                interval_s=0.6,
+            )
+            screencap(out_dir, "09e-phase4b-next-track.png")
+            record(
+                "Phase 4B widget Next track transition",
+                "PASS" if ui_next is not None else "FAIL",
+                f"both_widgets_updated_to_solar_flare={ui_next is not None}",
+            )
+
+            # 4. Verify Previous restart (>3000ms stays on Track 2 near 0ms) & skip (<=3000ms returns to Track 1)
+            past_threshold = wait_for(
+                lambda: (lambda s_p: s_p if (s_p[1] is not None and s_p[1] > 3200) else None)(sample_playback_state()),
+                timeout_s=8.0,
+                interval_s=0.4,
+            )
+            prev_restart_ok = False
+            prev_skip_ok = False
+            pos_before_restart = past_threshold[1] if past_threshold else None
+            pos_after_restart = None
+            prev_btn = find_wide_control(ui_next or ui_liked or ui_playing, "widget_btn_prev")
+            if prev_btn is not None:
+                prx, pry = center(prev_btn[1])
+                if pos_before_restart is not None:
+                    adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
+                    restarted_state = wait_for(
+                        lambda: (lambda s_p: s_p if (s_p[1] is not None and s_p[1] < 2500) else None)(sample_playback_state()),
+                        timeout_s=5.0,
+                        interval_s=0.3,
+                    )
+                    pos_after_restart = restarted_state[1] if restarted_state else None
+                    chk_stay = dump_ui(out_dir, "ui-4b-prev-restarted.xml")
+                    prev_restart_ok = (
+                        pos_after_restart is not None
+                        and check_both_widgets_show_fixture(chk_stay, "Solar Flare", "Vector Echo")[0]
+                    )
+                adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
+                ui_prev = wait_for(
+                    lambda: (lambda r: r if check_both_widgets_show_fixture(r, "Dawn Chorus", "Monochrome Synth")[0] else None)(
+                        dump_ui(out_dir, "ui-4b-prev-poll.xml")
+                    ),
+                    timeout_s=15.0,
+                    interval_s=0.6,
+                )
+                prev_skip_ok = ui_prev is not None
+            else:
+                ui_prev = None
+            record(
+                "Phase 4B widget Previous restart (>3s) & skip (<=3s)",
+                "PASS" if (prev_restart_ok and prev_skip_ok) else "FAIL",
+                f"pos_before_restart={pos_before_restart}, pos_after_restart={pos_after_restart}, "
+                f"restart_ok={prev_restart_ok}, skip_ok={prev_skip_ok}",
+            )
+
+            # 5. Tap Pause -> returns to "Play" state and stops playback position progression
+            pause_btn = find_wide_control(ui_prev or ui_next, "widget_btn_play_pause", "Pause")
+            if pause_btn is not None:
+                pax, pay = center(pause_btn[1])
+                adb(["shell", "input", "tap", str(pax), str(pay)], timeout=15)
+            ui_paused = wait_for(
+                lambda: (lambda r: r if find_wide_control(r, "widget_btn_play_pause", "Play") is not None else None)(
+                    dump_ui(out_dir, "ui-4b-paused-poll.xml")
+                ),
+                timeout_s=12.0,
+                interval_s=0.6,
+            )
+            pause_st1, pause_pos1, _ = sample_playback_state()
+            time.sleep(1.0)
+            pause_st2, pause_pos2, _ = sample_playback_state()
+            is_paused_state = bool(pause_st2 and ("PAUSED" in pause_st2 or pause_st2.startswith("2")))
+            pos_stopped = pause_pos1 is not None and pause_pos2 is not None and abs(pause_pos2 - pause_pos1) <= 50
+            screencap(out_dir, "09f-phase4b-paused.png")
+            record(
+                "Phase 4B widget Pause stops playback",
+                "PASS" if (ui_paused is not None and is_paused_state and pos_stopped) else "FAIL",
+                f"play_desc_restored={ui_paused is not None}, media_state=({pause_st1}->{pause_st2}), "
+                f"pos=({pause_pos1}->{pause_pos2})",
+            )
+
+            # 6. Cold & warm Now Playing navigation (2x2 cold MainActivity start + 4x2 warm onNewIntent)
+            def is_expanded_player(r: ET.Element | None) -> bool:
+                return has_text(r, "Dawn Chorus") and (has_text(r, "Queue") or has_text(r, "Shuffle") or has_text(r, "Close"))
+
+            home_for_open = dump_ui(out_dir, "ui-4b-pre-open.xml")
+            compact_widgets = [w for w in collect_workspace_widgets(home_for_open) if classify_workspace_widget(w) == "compact"]
+            if compact_widgets:
+                cx, cy = center(compact_widgets[0]["bounds"])
+                adb(["shell", "input", "tap", str(cx), str(cy)], timeout=15)
+            ui_cold_opened = wait_for(
+                lambda: (lambda r: r if is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-cold-opened.xml")),
+                timeout_s=12.0,
+                interval_s=0.6,
+            )
+            act_dump_cold = adb(["shell", "dumpsys", "activity", "activities"], timeout=15).stdout
+            cold_main_resumed = f"{PKG}/.MainActivity" in act_dump_cold
+            screencap(out_dir, "09g-phase4b-cold-open-player.png")
+
+            # Collapse player to Home tab inside warm MainActivity, return to launcher, then tap 4x2 wide card
+            close_node = find_node(ui_cold_opened, desc="Close") if ui_cold_opened is not None else None
+            if close_node is not None:
+                clx, cly = center(close_node[1])
+                adb(["shell", "input", "tap", str(clx), str(cly)], timeout=15)
+            else:
+                adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=15)
+            wait_for(
+                lambda: (lambda r: r if not is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-collapsed-poll.xml")),
+                timeout_s=8.0,
+                interval_s=0.4,
+            )
+            home_warm = go_home_ready(out_dir, "ui-4b-warm-home.xml")
+            wide_title_node = find_wide_control(home_warm, "widget_title")
+            if wide_title_node is not None:
+                wtx, wty = center(wide_title_node[1])
+                adb(["shell", "input", "tap", str(wtx), str(wty)], timeout=15)
+            ui_warm_opened = wait_for(
+                lambda: (lambda r: r if is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-warm-opened.xml")),
+                timeout_s=12.0,
+                interval_s=0.6,
+            )
+            screencap(out_dir, "09h-phase4b-warm-open-player.png")
+            record(
+                "Phase 4B cold & warm Now Playing navigation",
+                "PASS" if (cold_main_resumed and ui_cold_opened is not None and ui_warm_opened is not None) else "FAIL",
+                f"cold_main={cold_main_resumed}, cold_expanded={ui_cold_opened is not None}, "
+                f"warm_on_new_intent_expanded={ui_warm_opened is not None}",
+            )
+            go_home_ready(out_dir, "ui-4b-cleanup-home.xml")
+        else:
+            for name in (
+                "Phase 4B widget Play from background & FGS start",
+                "Phase 4B widget Favourite toggle",
+                "Phase 4B widget Next track transition",
+                "Phase 4B widget Previous restart (>3s) & skip (<=3s)",
+                "Phase 4B widget Pause stops playback",
+                "Phase 4B cold & warm Now Playing navigation",
+            ):
+                record(name, "NOT TESTED", "Blocked because Phase 4B offline audio fixture setup failed")
+        (out_dir / "phase4b-diagnostics.txt").write_text("\n".join(phase4b_diag) + "\n", encoding="utf-8")
+
         # Capture Launcher3 + AppWidgetService diagnostics and test each widget's expand -> contract resize
         # independently with free adjacent launcher rows.
         def capture_widget_runtime_details(aw_text: str, widget_id: int) -> str:
@@ -1780,7 +2189,13 @@ def main() -> int:
     (out_dir / "appwidget-final.txt").write_text(dumpsys_appwidget(), encoding="utf-8")
     full_log = adb(["logcat", "-d"]).stdout
     (out_dir / "logcat.txt").write_text(full_log, encoding="utf-8")
-    fatal_any = [line for line in full_log.splitlines() if "FATAL EXCEPTION" in line or "AndroidRuntime" in line]
+    fatal_any = [
+        line
+        for line in full_log.splitlines()
+        if "FATAL EXCEPTION" in line
+        or "AndroidRuntime" in line
+        or "ForegroundServiceStartNotAllowedException" in line
+    ]
     (out_dir / "fatal-errors.txt").write_text("\n".join(fatal_any) + "\n", encoding="utf-8")
 
     # Markdown summary
@@ -1796,7 +2211,7 @@ def main() -> int:
         summary_lines.append(f"| {name} | {scope} | **{status}** | {safe_detail} |")
     summary_lines += [
         "",
-        "> Note: Deterministic artwork fixtures exercise paused `RESUME` rendering via `WidgetStateStore` (`now_playing_widget.xml`) through `MonoApp`/`WidgetHost` recreation without `MainActivity` empty-player startup. Live `isPlaying=true` playback, track skip, favourite toggles, and click navigation remain NOT TESTED until Phase 4B.",
+        "> Note: Phase 4A/4A.1 visual checks exercise paused `RESUME` rendering via `WidgetStateStore` (`now_playing_widget.xml`), while Phase 4B interactive checks inject deterministic offline WAV `downloads.json` + `resume.json` fixtures to verify background Play (`PlaybackService` FGS), Favourite toggle, Next/Previous track transitions, Pause, and 2x2 Now Playing navigation without external network credentials.",
     ]
     summary_text = "\n".join(summary_lines) + "\n"
     (out_dir / "validation-summary.md").write_text(summary_text, encoding="utf-8")
