@@ -1471,6 +1471,41 @@ class WidgetPlaybackObserverTest {
         observer.release()
     }
 
+    @Test
+    fun lateResumeFallbackLoaderCompletionDoesNotOverrideLivePlaybackOrClearedQueue() {
+        val resumeGate = CompletableDeferred<WidgetTrackSnapshot?>()
+        val renderedTitles = mutableListOf<String?>()
+        val observer = createObserver(
+            resumeLoader = { resumeGate.await() },
+            snapshotWriter = { state, clearedByEmpty -> WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty) },
+        )
+        observer.setRenderSink { renderedTitles.add(it.displayState.title) }
+
+        // Activation holds initial EMPTY while initial resume loader is still suspended.
+        observer.setWidgetsPresent(true)
+        pumpMain()
+        assertNull("Observer must not publish premature EMPTY before resume settles", observer.renderedState.value)
+
+        // Live active playback arrives before slow resume loader finishes.
+        val player = TestPlayer().apply {
+            setItems(listOf(mediaItem("live-fast", "Fast Live Track", "Live Artist", null)), index = 0, playing = true)
+        }
+        observer.attachPlayer(player)
+        pumpMain()
+        assertEquals("Fast Live Track", observer.renderedState.value?.displayState?.title)
+
+        // Late resume result completes after active playback and after queue clear -> never overrides either.
+        resumeGate.complete(WidgetTrackSnapshot("stale-resume", null, "Stale Resume Track", "Stale Artist", null, false, false, false))
+        pumpMain()
+        assertEquals("Fast Live Track", observer.renderedState.value?.displayState?.title)
+
+        player.setItems(emptyList(), index = 0, playing = false)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(WidgetStateStore(context).isClearedByEmpty())
+        observer.release()
+    }
+
     private fun createObserver(
         artworkLoader: suspend (String?, String?, String?) -> WidgetArtworkResult = { _, _, _ ->
             WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT)

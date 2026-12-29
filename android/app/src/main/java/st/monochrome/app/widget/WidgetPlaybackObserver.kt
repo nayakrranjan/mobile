@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -187,6 +188,7 @@ class WidgetPlaybackObserver internal constructor(
         val local: LocalPlayerSnapshot? = null,
         val resumeFallback: WidgetTrackSnapshot? = null,
         val clearedByLiveEmpty: Boolean = false,
+        val resumeSettled: Boolean = false,
     )
 
     private val _widgetsPresent = MutableStateFlow(false)
@@ -247,15 +249,16 @@ class WidgetPlaybackObserver internal constructor(
                     resumeLoaded = true
                     _localState.update { state ->
                         if (state.local is LocalPlayerSnapshot.Active) {
-                            state.copy(resumeFallback = paused, clearedByLiveEmpty = false)
+                            state.copy(resumeFallback = paused, clearedByLiveEmpty = false, resumeSettled = true)
                         } else {
-                            state
+                            state.copy(resumeSettled = true)
                         }
                     }
                     enqueueLocalWrite(local.track)
                 }
                 LocalPlayerSnapshot.Empty -> {
                     resumeLoaded = true
+                    _localState.update { it.copy(resumeSettled = true) }
                     enqueueLocalEmptyInvalidation()
                 }
                 null -> ensureResumeLoaded()
@@ -265,7 +268,7 @@ class WidgetPlaybackObserver internal constructor(
             resumeLoadJob?.cancel()
             resumeLoadJob = null
             resumeLoaded = false
-            _localState.update { it.copy(resumeFallback = null) }
+            _localState.update { it.copy(resumeFallback = null, resumeSettled = false) }
             artworkGeneration++
             artworkJob?.cancel()
             artworkJob = null
@@ -489,6 +492,7 @@ class WidgetPlaybackObserver internal constructor(
                     local = snapshot,
                     resumeFallback = if (widgetsActive) snapshot.track.copy(isPlaying = false) else null,
                     clearedByLiveEmpty = false,
+                    resumeSettled = true,
                 )
                 if (widgetsActive) {
                     enqueueLocalWrite(snapshot.track)
@@ -512,6 +516,7 @@ class WidgetPlaybackObserver internal constructor(
                     local = LocalPlayerSnapshot.Empty,
                     resumeFallback = null,
                     clearedByLiveEmpty = true,
+                    resumeSettled = true,
                 )
                 if (_widgetsPresent.value) {
                     enqueueLocalEmptyInvalidation()
@@ -531,13 +536,13 @@ class WidgetPlaybackObserver internal constructor(
             _localState.update { state ->
                 if (state.clearedByLiveEmpty) {
                     shouldReturn = true
-                    state
+                    state.copy(resumeSettled = true)
                 } else {
                     resumeLoaded = true
                     if (state.local == null && state.resumeFallback == null) {
-                        state.copy(resumeFallback = loaded)
+                        state.copy(resumeFallback = loaded, resumeSettled = true)
                     } else {
-                        state
+                        state.copy(resumeSettled = true)
                     }
                 }
             }
@@ -609,16 +614,26 @@ class WidgetPlaybackObserver internal constructor(
                             libraryFlow,
                             customCoversFlow,
                         ) { localState, remoteSnapshot, following, library, covers ->
-                            val displayState = WidgetStateAggregator.select(
-                                local = localState.local,
-                                remote = remoteSnapshot,
-                                partyFollowing = following,
-                                resumeFallback = if (localState.clearedByLiveEmpty) null else localState.resumeFallback,
-                                likedIds = library.likedIds,
-                                libraryReady = library.ready,
-                            )
-                            displayState to covers
+                            val waitingInitialResume =
+                                localState.local == null &&
+                                    remoteSnapshot == null &&
+                                    !localState.clearedByLiveEmpty &&
+                                    !localState.resumeSettled
+                            if (waitingInitialResume) {
+                                null
+                            } else {
+                                val displayState = WidgetStateAggregator.select(
+                                    local = localState.local,
+                                    remote = remoteSnapshot,
+                                    partyFollowing = following,
+                                    resumeFallback = if (localState.clearedByLiveEmpty) null else localState.resumeFallback,
+                                    likedIds = library.likedIds,
+                                    libraryReady = library.ready,
+                                )
+                                displayState to covers
+                            }
                         }
+                            .filterNotNull()
                             .distinctUntilChangedBy { (state, covers) -> state.coalescingKey() to covers }
                     }
                 }
