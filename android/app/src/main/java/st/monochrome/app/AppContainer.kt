@@ -49,6 +49,7 @@ import st.monochrome.app.data.createCore
 import st.monochrome.app.playback.DeviceConnect
 import st.monochrome.app.playback.PartyMode
 import st.monochrome.app.playback.DownloadService
+import st.monochrome.app.widget.WidgetActionDispatcher
 import st.monochrome.app.widget.WidgetHost
 import st.monochrome.app.widget.WidgetPlaybackObserver
 
