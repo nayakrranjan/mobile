@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.View
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -614,8 +615,12 @@ class NowPlayingWidgetProviderTest {
         val compactAttrs = parseTargetCellAttrs(R.xml.widget_now_playing_2x2_info)
         assertEquals("4", wideAttrs["targetCellWidth"])
         assertEquals("1", wideAttrs["targetCellHeight"])
+        assertEquals("96dp", wideAttrs["minHeight"])
+        assertEquals("96dp", wideAttrs["minResizeHeight"])
         assertEquals("2", compactAttrs["targetCellWidth"])
         assertEquals("1", compactAttrs["targetCellHeight"])
+        assertEquals("96dp", compactAttrs["minHeight"])
+        assertEquals("96dp", compactAttrs["minResizeHeight"])
 
         if (wideInfo != null && compactInfo != null) {
             assertEquals(R.layout.widget_now_playing_4x2, wideInfo.initialLayout)
@@ -670,8 +675,8 @@ class NowPlayingWidgetProviderTest {
         val inflated302 = view302!!.apply(context, parent302)
 
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
-            assertEquals((84 * density).toInt(), inflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
-            assertEquals((92 * density).toInt(), inflated302.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+            assertEquals((80 * density).toInt(), inflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+            assertEquals((88 * density).toInt(), inflated302.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
         } else {
             // API 31+ uses SizeF-backed RemoteViews carrying both compact and regular variants in a single RemoteViews.
             assertEquals(R.layout.widget_now_playing_4x2, view301.layoutId)
@@ -690,9 +695,47 @@ class NowPlayingWidgetProviderTest {
         assertNotNull(updated301)
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
             val reInflated301 = updated301!!.apply(context, android.widget.FrameLayout(context))
-            assertEquals((92 * density).toInt(), reInflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
+            assertEquals((88 * density).toInt(), reInflated301.findViewById<View>(R.id.widget_artwork_frame).layoutParams.height)
         }
         assertNull("Widget updates must never start PlaybackService", Shadows.shadowOf(app).nextStartedService)
+
+        observer.release()
+    }
+
+    @Test
+    fun suppressingPrematureEmptyWorksWithWidgetHostPlaceholderAndResumeSettlement() {
+        val resumeGate = CompletableDeferred<WidgetTrackSnapshot?>()
+        val observer = createObserver(resumeLoader = { resumeGate.await() })
+        val idsByComponent = mutableMapOf(
+            wideComponent() to intArrayOf(401),
+            compactComponent() to intArrayOf(),
+        )
+        val deliveredTitles = mutableListOf<String?>()
+        val host = WidgetHost(
+            context = context,
+            observer = observer,
+            wideComponent = wideComponent(),
+            compactComponent = compactComponent(),
+            widgetIdsLookup = { idsByComponent[it] ?: IntArray(0) },
+            widgetUpdater = { _, _ -> },
+            remoteViewsRenderer = { _, state, _ ->
+                deliveredTitles.add(state.title)
+                android.widget.RemoteViews(context.packageName, R.layout.widget_now_playing_4x2)
+            },
+        )
+
+        // onUpdate immediately delivers host placeholder while resume is still loading.
+        host.onUpdate(WidgetSize.SIZE_4X2, intArrayOf(401))
+        pumpMain()
+        assertEquals(listOf<String?>(null), deliveredTitles)
+        assertNull("Observer must not emit EMPTY into render sink before resume settles", observer.renderedState.value)
+
+        // Once resume settles with saved track, host receives saved track cleanly.
+        resumeGate.complete(
+            WidgetTrackSnapshot("res-1", null, "Settled Track", "Settled Artist", null, false, false, false),
+        )
+        pumpMain()
+        assertEquals(listOf<String?>(null, "Settled Track"), deliveredTitles)
 
         observer.release()
     }

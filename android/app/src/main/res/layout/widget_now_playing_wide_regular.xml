@@ -23,15 +23,15 @@
             android:layout_height="match_parent"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="12dp"
-            android:paddingTop="6dp"
-            android:paddingEnd="12dp"
-            android:paddingBottom="6dp">
+            android:paddingStart="10dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="4dp">
 
             <FrameLayout
                 android:id="@+id/widget_artwork_frame"
-                android:layout_width="92dp"
-                android:layout_height="92dp"
+                android:layout_width="88dp"
+                android:layout_height="88dp"
                 android:background="@drawable/widget_artwork_placeholder"
                 android:clipToOutline="true">
 
@@ -44,8 +44,8 @@
 
                 <ImageView
                     android:id="@+id/widget_artwork_fallback"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
                     android:layout_gravity="center"
                     android:importantForAccessibility="no"
                     android:src="@drawable/widget_ic_music_note"
@@ -56,21 +56,21 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:paddingStart="12dp">
+                android:paddingStart="10dp">
 
                 <LinearLayout
                     android:id="@+id/widget_metadata_stack"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
+                    android:layout_height="match_parent"
                     android:gravity="center_horizontal"
                     android:orientation="vertical">
 
                     <LinearLayout
                         android:id="@+id/widget_metadata_text"
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center"
+                        android:layout_height="0dp"
+                        android:layout_weight="1"
+                        android:gravity="bottom|center_horizontal"
                         android:orientation="vertical">
 
                         <TextView
@@ -81,7 +81,7 @@
                             android:gravity="center_horizontal"
                             android:includeFontPadding="false"
                             android:paddingStart="0dp"
-                            android:paddingEnd="36dp"
+                            android:paddingEnd="32dp"
                             android:singleLine="true"
                             android:text="@string/widget_nothing_playing"
                             android:textAlignment="center"
@@ -98,7 +98,7 @@
                             android:gravity="center_horizontal"
                             android:includeFontPadding="false"
                             android:paddingStart="0dp"
-                            android:paddingEnd="36dp"
+                            android:paddingEnd="32dp"
                             android:singleLine="true"
                             android:text="@string/widget_tap_to_open"
                             android:textAlignment="center"
@@ -149,16 +149,23 @@
                             android:scaleType="fitCenter"
                             android:src="@drawable/widget_ic_next" />
                     </LinearLayout>
+
+                    <FrameLayout
+                        android:id="@+id/widget_bottom_spacer"
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="0.40"
+                        android:importantForAccessibility="no" />
                 </LinearLayout>
 
                 <ImageButton
                     android:id="@+id/widget_btn_like"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
                     android:layout_gravity="top|end"
                     android:background="@drawable/widget_control_ripple"
                     android:contentDescription="@string/player_like"
-                    android:padding="8dp"
+                    android:padding="6dp"
                     android:scaleType="fitCenter"
                     android:src="@drawable/widget_ic_heart_outline"
                     android:visibility="gone" />

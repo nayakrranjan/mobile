@@ -372,7 +372,7 @@ object WidgetRenderer {
     private const val CARD_RADIUS_2X2_PX = 20f
     private const val ARTWORK_RADIUS_PX = 12f
     internal const val WIDE_COMPACT_WIDTH_DP = 220
-    internal const val WIDE_COMPACT_HEIGHT_DP = 110
+    internal const val WIDE_COMPACT_HEIGHT_DP = 96
     internal const val WIDE_REGULAR_MIN_WIDTH_DP = 248
     internal const val WIDE_REGULAR_MIN_HEIGHT_DP = 126
 }

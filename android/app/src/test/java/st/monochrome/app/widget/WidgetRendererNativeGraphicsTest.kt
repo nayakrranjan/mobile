@@ -34,6 +34,12 @@ class WidgetRendererNativeGraphicsTest {
         WidgetRendererTest.assertWideLayoutInvariants(
             targetContext = context,
             widthDp = 220,
+            heightDp = 96,
+            verifyMetadataContainment = true,
+        )
+        WidgetRendererTest.assertWideLayoutInvariants(
+            targetContext = context,
+            widthDp = 220,
             heightDp = 110,
             verifyMetadataContainment = true,
         )
@@ -106,6 +112,33 @@ class WidgetRendererNativeGraphicsTest {
         val artistBottom = WidgetRendererTest.bounds(root, artist).bottom
         val gapDp = (controlsTop - artistBottom) / context.resources.displayMetrics.density
         assertTrue("Expected tight metadata-to-controls spacing, was ${gapDp}dp", gapDp in 4f..14f)
+
+        // Tall 4x2 allocation also keeps controls grouped below metadata with RemoteViews-compatible spacer.
+        val tallRoot = WidgetRendererTest.inflateAndMeasure(
+            context,
+            WidgetRenderer.renderResponsive(
+                context = context,
+                size = WidgetSize.SIZE_4X2,
+                state = WidgetDisplayState(
+                    trackId = "tall-1",
+                    title = "Show Out",
+                    artist = "Kid Cudi",
+                    isPlaying = true,
+                    isLiked = true,
+                    source = WidgetPlaybackSource.LOCAL,
+                ),
+                artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
+                options = fourByTwoOptions,
+            ),
+            widthDp = 295,
+            heightDp = 267,
+        )
+        val tallControlsTop = WidgetRendererTest.bounds(tallRoot, tallRoot.findViewById<View>(R.id.widget_controls_row)).top
+        val tallArtistBottom = WidgetRendererTest.bounds(tallRoot, tallRoot.findViewById<TextView>(R.id.widget_artist)).bottom
+        val tallSpacer = tallRoot.findViewById<View>(R.id.widget_bottom_spacer)
+        val tallGapDp = (tallControlsTop - tallArtistBottom) / context.resources.displayMetrics.density
+        assertTrue("Expected tight tall metadata-to-controls spacing, was ${tallGapDp}dp", tallGapDp in 4f..14f)
+        assertTrue("Expected positive bottom centering spacer in tall 4x2", tallSpacer.height > 0)
     }
 
     @Test
@@ -123,7 +156,7 @@ class WidgetRendererNativeGraphicsTest {
             options = wideOptions,
         )
 
-        for ((w, h) in listOf(110 to 110, 137 to 132, 137 to 267)) {
+        for ((w, h) in listOf(110 to 96, 110 to 110, 137 to 132, 137 to 267)) {
             val root = WidgetRendererTest.inflateAndMeasure(
                 context,
                 WidgetRenderer.renderResponsive(

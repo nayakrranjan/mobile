@@ -239,10 +239,10 @@ class WidgetRendererTest {
             heightDp = 132,
         )
         val density = context.resources.displayMetrics.density
-        assertEquals((92 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_artwork_frame).height)
+        assertEquals((88 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_artwork_frame).height)
         assertEquals((48 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_btn_play_pause).height)
         assertTrue(regular4x1Root.findViewById<View>(R.id.widget_btn_play_pause).width >= (48 * density).toInt())
-        assertEquals((36 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_btn_like).height)
+        assertEquals((32 * density).toInt(), regular4x1Root.findViewById<View>(R.id.widget_btn_like).height)
 
         // Orientation-aware selection on API 26-30: portrait uses maxHeight (when present) and minWidth,
         // while landscape uses minHeight and maxWidth.
@@ -266,6 +266,16 @@ class WidgetRendererTest {
                 kotlin.math.abs(Color.blue(topCenterPixel) - Color.blue(innerTopPixel)) <= 6,
         )
 
+        assertWideLayoutInvariants(
+            targetContext = context,
+            widthDp = 220,
+            heightDp = 96,
+            verifyMetadataContainment = false,
+            options = Bundle().apply {
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 220)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 96)
+            },
+        )
         assertWideLayoutInvariants(
             targetContext = context,
             widthDp = 295,
@@ -292,7 +302,7 @@ class WidgetRendererTest {
             isPlaying = false,
             source = WidgetPlaybackSource.LOCAL,
         )
-        for ((w, h) in listOf(110 to 110, 137 to 132, 137 to 267)) {
+        for ((w, h) in listOf(110 to 96, 110 to 110, 137 to 132, 137 to 267)) {
             val root = inflateAndMeasure(
                 context,
                 WidgetRenderer.renderResponsive(
