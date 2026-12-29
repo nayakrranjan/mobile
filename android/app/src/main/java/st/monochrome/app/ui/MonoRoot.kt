@@ -165,9 +165,11 @@ internal fun resolveOpenPlayerAction(
     playerActive: Boolean,
     playerConnected: Boolean,
     restoreSettled: Boolean,
+    hasLocalPlayback: Boolean = false,
 ): OpenPlayerAction = when {
     !requestedOpen -> OpenPlayerAction.WAIT
     playerActive -> OpenPlayerAction.EXPAND_AND_CONSUME
+    hasLocalPlayback -> OpenPlayerAction.WAIT
     playerConnected && restoreSettled -> OpenPlayerAction.CONSUME_WITHOUT_EXPAND
     else -> OpenPlayerAction.WAIT
 }
@@ -185,16 +187,17 @@ fun MonoRoot(container: AppContainer, player: PlayerConnection, openPlayer: Muta
     val requestedOpen by openPlayer.collectAsStateWithLifecycle()
     val playerConnected by player.connected.collectAsStateWithLifecycle()
     val restoreSettled by container.widgetObserver.initialRestoreSettled.collectAsStateWithLifecycle()
+    val hasLocalPlayback by container.widgetObserver.hasLocalPlayback.collectAsStateWithLifecycle()
 
-    LaunchedEffect(requestedOpen, playerState.active, playerConnected, restoreSettled) {
-        when (resolveOpenPlayerAction(requestedOpen, playerState.active, playerConnected, restoreSettled)) {
+    LaunchedEffect(requestedOpen, playerState.active, playerConnected, restoreSettled, hasLocalPlayback) {
+        when (resolveOpenPlayerAction(requestedOpen, playerState.active, playerConnected, restoreSettled, hasLocalPlayback)) {
             OpenPlayerAction.EXPAND_AND_CONSUME -> {
                 expanded = true
                 openPlayer.value = false
             }
             OpenPlayerAction.CONSUME_WITHOUT_EXPAND -> {
                 withFrameNanos { }
-                if (!playerState.active) {
+                if (!playerState.active && !hasLocalPlayback) {
                     openPlayer.value = false
                 }
             }

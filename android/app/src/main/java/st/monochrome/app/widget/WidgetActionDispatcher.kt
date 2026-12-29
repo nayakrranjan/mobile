@@ -3,6 +3,7 @@ package st.monochrome.app.widget
 import android.content.ComponentName
 import android.content.Context
 import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -35,7 +36,7 @@ import st.monochrome.core.ConnectPlayback
 
 internal interface WidgetPlaybackSessionClient {
     val player: Player
-    suspend fun awaitDispatchBarrier()
+    suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean = false)
     fun release()
 }
 
@@ -232,26 +233,25 @@ class WidgetActionDispatcher internal constructor(
             if (!widgetObserver.awaitInitialRestoreSettled(commandTimeoutMs)) {
                 return false
             }
-            val result = withContext(mainDispatcher) {
-                if (!hasInstalledWidgets()) return@withContext LocalDispatchOutcome.REJECTED
+            val (outcome, waitForPlaybackStart) = withContext(mainDispatcher) {
+                if (!hasInstalledWidgets()) return@withContext LocalDispatchOutcome.REJECTED to false
                 val switchedRemote = activeRemotePlayback()
                 if (switchedRemote != null) {
-                    return@withContext if (handleRemoteTransport(action, expectedTrackId, switchedRemote)) {
-                        LocalDispatchOutcome.HANDLED_REMOTELY
-                    } else {
-                        LocalDispatchOutcome.REJECTED
-                    }
+                    val remoteOk = handleRemoteTransport(action, expectedTrackId, switchedRemote)
+                    return@withContext (if (remoteOk) LocalDispatchOutcome.HANDLED_REMOTELY else LocalDispatchOutcome.REJECTED) to false
                 }
                 if (executeLocalPlayerCommand(client.player, action, expectedTrackId)) {
-                    LocalDispatchOutcome.EXECUTED_LOCAL
+                    val startedPlayback = action == WidgetAction.TOGGLE_PLAY_PAUSE &&
+                        (client.player.isPlaying || client.player.playWhenReady)
+                    LocalDispatchOutcome.EXECUTED_LOCAL to startedPlayback
                 } else {
-                    LocalDispatchOutcome.REJECTED
+                    LocalDispatchOutcome.REJECTED to false
                 }
             }
-            if (result == LocalDispatchOutcome.EXECUTED_LOCAL) {
-                client.awaitDispatchBarrier()
+            if (outcome == LocalDispatchOutcome.EXECUTED_LOCAL) {
+                client.awaitDispatchBarrier(waitForPlaybackStart)
             }
-            return result != LocalDispatchOutcome.REJECTED
+            return outcome != LocalDispatchOutcome.REJECTED
         } finally {
             withContext(NonCancellable + mainDispatcher) {
                 runCatching { client.release() }
@@ -328,10 +328,15 @@ class WidgetActionDispatcher internal constructor(
 
     private class Media3SessionClient(
         private val controller: MediaController,
+        private val mainDispatcher: CoroutineDispatcher,
+        private val playbackStartWaitMs: Long,
     ) : WidgetPlaybackSessionClient {
         override val player: Player get() = controller
 
-        override suspend fun awaitDispatchBarrier() {
+        override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
+            if (waitForPlaybackStart) {
+                awaitPlaybackStarted()
+            }
             val handler = Handler(controller.applicationLooper)
             awaitLooperPass(handler)
             awaitLooperPass(handler)
@@ -340,6 +345,43 @@ class WidgetActionDispatcher internal constructor(
         override fun release() {
             controller.release()
         }
+
+        private suspend fun awaitPlaybackStarted() {
+            withTimeoutOrNull(playbackStartWaitMs) {
+                withContext(mainDispatcher) {
+                    if (isPlaybackStartSettled(controller)) return@withContext
+                    suspendCancellableCoroutine<Unit> { continuation ->
+                        val listener = object : Player.Listener {
+                            override fun onEvents(player: Player, events: Player.Events) {
+                                if (isPlaybackStartSettled(player) && continuation.isActive) {
+                                    controller.removeListener(this)
+                                    continuation.resume(Unit)
+                                }
+                            }
+                        }
+                        val appHandler = Handler(controller.applicationLooper)
+                        controller.addListener(listener)
+                        continuation.invokeOnCancellation {
+                            if (Looper.myLooper() == controller.applicationLooper) {
+                                controller.removeListener(listener)
+                            } else {
+                                appHandler.post { controller.removeListener(listener) }
+                            }
+                        }
+                        if (isPlaybackStartSettled(controller) && continuation.isActive) {
+                            controller.removeListener(listener)
+                            continuation.resume(Unit)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun isPlaybackStartSettled(player: Player): Boolean =
+            player.isPlaying ||
+                player.playerError != null ||
+                !player.playWhenReady ||
+                player.playbackState == Player.STATE_ENDED
 
         private suspend fun awaitLooperPass(handler: Handler) {
             suspendCancellableCoroutine { continuation ->
@@ -352,6 +394,7 @@ class WidgetActionDispatcher internal constructor(
 
     internal companion object {
         const val DEFAULT_COMMAND_TIMEOUT_MS = 5_000L
+        const val DEFAULT_PLAYBACK_START_WAIT_MS = 3_500L
 
         private suspend fun connectMediaController(context: Context): WidgetPlaybackSessionClient? {
             val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
@@ -364,7 +407,11 @@ class WidgetActionDispatcher internal constructor(
                 }
                 throw t
             }
-            return Media3SessionClient(controller)
+            return Media3SessionClient(
+                controller = controller,
+                mainDispatcher = Dispatchers.Main,
+                playbackStartWaitMs = DEFAULT_PLAYBACK_START_WAIT_MS,
+            )
         }
 
         private fun inspectSavedResume(context: Context): ResumeInspection {

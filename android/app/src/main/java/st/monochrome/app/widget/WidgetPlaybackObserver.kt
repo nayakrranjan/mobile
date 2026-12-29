@@ -232,6 +232,8 @@ class WidgetPlaybackObserver internal constructor(
     private var initialRestoreDeferred: CompletableDeferred<Boolean>? = null
     private val _initialRestoreSettled = MutableStateFlow(true)
     val initialRestoreSettled: StateFlow<Boolean> = _initialRestoreSettled.asStateFlow()
+    private val _hasLocalPlayback = MutableStateFlow(false)
+    val hasLocalPlayback: StateFlow<Boolean> = _hasLocalPlayback.asStateFlow()
 
     // Observation & persistence state confined to scope / persistLock.
     private var observationJob: Job? = null
@@ -469,6 +471,7 @@ class WidgetPlaybackObserver internal constructor(
             }
         }
         settledDeferred?.complete(false)
+        _hasLocalPlayback.value = false
         _localState.update { it.copy(local = null) }
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
@@ -498,6 +501,7 @@ class WidgetPlaybackObserver internal constructor(
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
         }
+        _hasLocalPlayback.value = false
         _localState.value = LocalObservationState()
         artworkGeneration++
         artworkJob?.cancel()
@@ -599,6 +603,7 @@ class WidgetPlaybackObserver internal constructor(
                 if (widgetsActive) {
                     resumeLoaded = true
                 }
+                _hasLocalPlayback.value = true
                 _localState.value = LocalObservationState(
                     local = snapshot,
                     resumeFallback = if (widgetsActive) snapshot.track.copy(isPlaying = false) else null,
@@ -623,6 +628,7 @@ class WidgetPlaybackObserver internal constructor(
                 resumeLoadJob?.cancel()
                 resumeLoadJob = null
                 resumeLoaded = true
+                _hasLocalPlayback.value = false
                 _localState.value = LocalObservationState(
                     local = LocalPlayerSnapshot.Empty,
                     resumeFallback = null,
