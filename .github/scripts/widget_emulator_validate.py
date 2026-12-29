@@ -116,16 +116,16 @@ def make_bright_png(path: Path) -> None:
 
 
 def make_tone_wav(path: Path, duration_s: int = 15, freq_hz: float = 440.0) -> None:
-    """Generates a deterministic mono 16-bit 44.1kHz PCM WAV audio fixture."""
+    """Generates a deterministic stereo 16-bit 44.1kHz PCM WAV audio fixture."""
     sample_rate = 44100
     total_frames = sample_rate * duration_s
     amp = 8000
     frames = bytearray()
     for i in range(total_frames):
         val = int(amp * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
-        frames.extend(struct.pack("<h", val))
+        frames.extend(struct.pack("<hh", val, val))
     with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(bytes(frames))
@@ -1948,6 +1948,28 @@ def main() -> int:
                 f"warm_on_new_intent_expanded={ui_warm_opened is not None}",
             )
             go_home_ready(out_dir, "ui-4b-cleanup-home.xml")
+            lc_raw = adb(["shell", "logcat", "-d", "-v", "time", "-t", "500"], timeout=15).stdout
+            lc_lines = [
+                line
+                for line in lc_raw.splitlines()
+                if any(
+                    tag in line
+                    for tag in (
+                        "PlaybackService",
+                        "ExoPlayer",
+                        "MediaSession",
+                        "MediaNotification",
+                        "WidgetAction",
+                        "LocalFirstDataSource",
+                        "AudioTrack",
+                        "MainActivity",
+                        "AndroidRuntime",
+                        PKG,
+                    )
+                )
+            ]
+            (out_dir / "phase4b-logcat.txt").write_text("\n".join(lc_lines) + "\n", encoding="utf-8")
+            phase4b_diag.append(f"logcat_relevant_lines={len(lc_lines)}")
         else:
             for name in (
                 "Phase 4B widget Play from background & FGS start",
