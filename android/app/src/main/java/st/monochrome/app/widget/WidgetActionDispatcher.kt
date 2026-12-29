@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Handler
 import java.util.concurrent.atomic.AtomicBoolean
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -72,6 +73,7 @@ class WidgetActionDispatcher internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val commandTimeoutMs: Long = DEFAULT_COMMAND_TIMEOUT_MS,
+    private val itemTrackResolver: (MediaItem) -> Track? = { it.track },
 ) {
     constructor(
         context: Context,
@@ -290,7 +292,7 @@ class WidgetActionDispatcher internal constructor(
     ): Boolean {
         if (player.mediaItemCount == 0) return false
         val item = player.currentMediaItem ?: return false
-        val currentTrackId = item.track?.id ?: item.mediaId
+        val currentTrackId = itemTrackResolver(item)?.id ?: item.mediaId
         if (currentTrackId != expectedTrackId) return false
 
         if (action != WidgetAction.TOGGLE_PLAY_PAUSE && isPartyBlocked()) return false

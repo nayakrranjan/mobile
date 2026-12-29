@@ -17,7 +17,6 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -396,10 +395,12 @@ class WidgetActionIntentsAndReceiverTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         val clearedUpdate = updates[11]
         assertNotNull("Host must emit cleared RemoteViews when queue empties", clearedUpdate)
-        clearedUpdate!!.views.reapply(context, wideInflated)
-        assertFalse(wideContainer.findViewById<ImageButton>(R.id.widget_btn_play_pause).hasOnClickListeners())
-        assertFalse(wideContainer.findViewById<ImageButton>(R.id.widget_btn_like).hasOnClickListeners())
-        assertTrue(wideContainer.findViewById<View>(R.id.widget_root).hasOnClickListeners())
+        val clearedContainer = FrameLayout(context)
+        val clearedInflated = clearedUpdate!!.views.apply(context, clearedContainer)
+        clearedContainer.addView(clearedInflated)
+        assertFalse(clearedContainer.findViewById<ImageButton>(R.id.widget_btn_play_pause).hasOnClickListeners())
+        assertFalse(clearedContainer.findViewById<ImageButton>(R.id.widget_btn_like).hasOnClickListeners())
+        assertTrue(clearedContainer.findViewById<View>(R.id.widget_root).hasOnClickListeners())
 
         observer.detachPlayer(player)
     }
@@ -416,7 +417,7 @@ class WidgetActionIntentsAndReceiverTest {
 
         override fun getState(): State {
             val base = State.Builder().setAvailableCommands(
-                Commands.Builder().addAll(
+                Player.Commands.Builder().addAll(
                     Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_GET_TIMELINE,
                     Player.COMMAND_GET_METADATA,

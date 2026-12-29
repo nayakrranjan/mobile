@@ -21,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -36,8 +37,6 @@ import st.monochrome.app.data.AuthoritativeLibrary
 import st.monochrome.app.data.LibraryState
 import st.monochrome.app.data.StreamQuality
 import st.monochrome.app.data.Track
-import st.monochrome.app.playback.QueueSource
-import st.monochrome.app.playback.toMediaItem
 import st.monochrome.core.ArtistRef
 import st.monochrome.core.ConnectPlayback
 import st.monochrome.core.CustomCoversState
@@ -55,10 +54,12 @@ class WidgetActionDispatcherTest {
     private lateinit var partyFollowingFlow: MutableStateFlow<Boolean>
     private lateinit var libraryFlow: MutableStateFlow<LibraryAuthoritativeSnapshot>
     private lateinit var customCoversFlow: MutableStateFlow<CustomCoversState>
+    private val trackRegistry = HashMap<String, Track>()
 
     @Before
     fun setUp() {
         WidgetStateStore(context).clear()
+        trackRegistry.clear()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         remoteFlow = MutableStateFlow(null)
         partyFollowingFlow = MutableStateFlow(false)
@@ -75,6 +76,7 @@ class WidgetActionDispatcherTest {
             snapshotWriter = { _, _ -> true },
             ioDispatcher = Dispatchers.Main.immediate,
             coalesceDelayMs = 0L,
+            itemTrackResolver = { item -> trackRegistry[item.mediaId] },
         )
     }
 
@@ -89,7 +91,7 @@ class WidgetActionDispatcherTest {
     fun localPlayPauseHandlesReadyIdleBufferingEndedAndErrorStates() = runOnRobolectricMain {
         val player = ActionTestPlayer()
         val tracks = listOf(sampleTrack("t1"), sampleTrack("t2"))
-        player.configure(tracks.map { it.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null) }, index = 0)
+        player.configure(tracks.map(::mediaItem), index = 0)
         observer.attachPlayer(player)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
@@ -121,7 +123,7 @@ class WidgetActionDispatcherTest {
         assertTrue(player.playWhenReadyState)
 
         // Player error -> prepares and plays.
-        player.setError(PlaybackException("err", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        player.setError(PlaybackException("err", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED))
         assertTrue(dispatcher.executeForTest(action(WidgetAction.TOGGLE_PLAY_PAUSE, "t1")))
         assertEquals(2, player.prepareCount)
         assertTrue(player.playWhenReadyState)
@@ -131,7 +133,7 @@ class WidgetActionDispatcherTest {
     fun previousUses3000msRestartThresholdAndNextValidatesBounds() = runOnRobolectricMain {
         val player = ActionTestPlayer()
         val tracks = listOf(sampleTrack("t1"), sampleTrack("t2"))
-        player.configure(tracks.map { it.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null) }, index = 1)
+        player.configure(tracks.map(::mediaItem), index = 1)
         player.setPlaybackState(Player.STATE_READY, playing = true)
         player.setPosition(5_000L)
         observer.attachPlayer(player)
@@ -140,7 +142,7 @@ class WidgetActionDispatcherTest {
         val dispatcher = createDispatcher(sessionFactory = { FakeSessionClient(player) })
 
         // Next and Previous on paused queue do not trigger autoplay; Previous respects >3000ms restart.
-        player.configure(tracks.map { it.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null) }, index = 0)
+        player.configure(tracks.map(::mediaItem), index = 0)
         player.setPlaybackState(Player.STATE_READY, playing = false)
         assertTrue(dispatcher.executeForTest(action(WidgetAction.NEXT, "t1")))
         assertEquals(1, player.index)
@@ -168,7 +170,7 @@ class WidgetActionDispatcherTest {
     @Test
     fun rejectsWhenNoWidgetsInstalledAndReleasesClientOnTimeout() = runOnRobolectricMain {
         val player = ActionTestPlayer()
-        player.configure(listOf(sampleTrack("t1").toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null)), index = 0)
+        player.configure(listOf(mediaItem(sampleTrack("t1"))), index = 0)
         observer.attachPlayer(player)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
@@ -253,7 +255,7 @@ class WidgetActionDispatcherTest {
     fun rejectsStaleTrackIntentAndSerializesRapidCommands() = runOnRobolectricMain {
         val player = ActionTestPlayer()
         val tracks = listOf(sampleTrack("t1"), sampleTrack("t2"))
-        player.configure(tracks.map { it.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null) }, index = 0)
+        player.configure(tracks.map(::mediaItem), index = 0)
         player.setPlaybackState(Player.STATE_READY, playing = false)
         observer.attachPlayer(player)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -305,7 +307,7 @@ class WidgetActionDispatcherTest {
                     player.shuffleModeEnabled = true
                     player.repeatMode = Player.REPEAT_MODE_ALL
                     player.configure(
-                        savedTracks.map { it.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null) },
+                        savedTracks.map(::mediaItem),
                         index = 0,
                         positionMs = 42_000L,
                     )
@@ -409,7 +411,7 @@ class WidgetActionDispatcherTest {
 
         // Live local guest playback can still pause while following party.
         val localGuest = ActionTestPlayer()
-        localGuest.configure(listOf(sampleTrack("guest-1").toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null)), 0)
+        localGuest.configure(listOf(mediaItem(sampleTrack("guest-1"))), 0)
         localGuest.setPlaybackState(Player.STATE_READY, playing = true)
         observer.attachPlayer(localGuest)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -459,7 +461,7 @@ class WidgetActionDispatcherTest {
         assertEquals(listOf(resumeTrack), toggledTracks)
 
         // Live attached player overrides resume and rejects stale resume ID.
-        player.configure(listOf(liveTrack.toMediaItem(StreamQuality.LOSSLESS, QueueSource.Context, null)), 0)
+        player.configure(listOf(mediaItem(liveTrack)), 0)
         observer.attachPlayer(player)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertFalse(dispatcher.executeForTest(action(WidgetAction.TOGGLE_LIKE, "resume-like")))
@@ -524,7 +526,16 @@ class WidgetActionDispatcherTest {
         ioDispatcher = Dispatchers.Main.immediate,
         mainDispatcher = Dispatchers.Main.immediate,
         commandTimeoutMs = 2_000L,
+        itemTrackResolver = { item -> trackRegistry[item.mediaId] },
     )
+
+    private fun mediaItem(track: Track): MediaItem {
+        trackRegistry[track.id] = track
+        return MediaItem.Builder()
+            .setMediaId(track.id)
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).build())
+            .build()
+    }
 
     private class FakeSessionClient(override val player: Player) : WidgetPlaybackSessionClient {
         var releaseCount = 0
@@ -650,7 +661,7 @@ class WidgetActionDispatcherTest {
         override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
 
         private companion object {
-            val COMMANDS: Commands = Commands.Builder().addAll(
+            val COMMANDS: Player.Commands = Player.Commands.Builder().addAll(
                 Player.COMMAND_PREPARE,
                 Player.COMMAND_PLAY_PAUSE,
                 Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,

@@ -3,6 +3,7 @@ package st.monochrome.app.widget
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
@@ -168,6 +169,7 @@ class WidgetPlaybackObserver internal constructor(
     private val snapshotWriter: suspend (state: WidgetDisplayState?, clearedByEmpty: Boolean) -> Boolean,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val coalesceDelayMs: Long = DEFAULT_COALESCE_MS,
+    private val itemTrackResolver: (MediaItem) -> Track? = { it.track },
 ) {
     constructor(
         context: Context,
@@ -434,9 +436,10 @@ class WidgetPlaybackObserver internal constructor(
                 if (item == null) {
                     AttachedPlayerInspection.EmptyQueue
                 } else {
+                    val resolvedTrack = itemTrackResolver(item)
                     AttachedPlayerInspection.ActiveTrack(
-                        track = item.track,
-                        mediaId = item.track?.id ?: item.mediaId,
+                        track = resolvedTrack,
+                        mediaId = resolvedTrack?.id ?: item.mediaId,
                         playWhenReady = p.isPlaying || p.playWhenReady,
                     )
                 }

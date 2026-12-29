@@ -64,7 +64,7 @@ class ResumeListenerTest {
                 }
                 synchronized(writes) { writes.add(json) }
             },
-            clearSnapshot = { clears.incrementAndGet() },
+            clearSnapshot = { _ -> clears.incrementAndGet() },
             ioDispatcher = ioDispatcher,
         )
 
@@ -109,7 +109,7 @@ class ResumeListenerTest {
                 }
                 synchronized(ops) { ops.add("WRITE:$json") }
             },
-            clearSnapshot = {
+            clearSnapshot = { _ ->
                 synchronized(ops) { ops.add("CLEAR") }
             },
             ioDispatcher = ioDispatcher,
@@ -224,7 +224,7 @@ class ResumeListenerTest {
 
         override fun getState(): State {
             val base = State.Builder().setAvailableCommands(
-                Commands.Builder().addAll(
+                Player.Commands.Builder().addAll(
                     Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_GET_TIMELINE,
                     Player.COMMAND_GET_METADATA,
