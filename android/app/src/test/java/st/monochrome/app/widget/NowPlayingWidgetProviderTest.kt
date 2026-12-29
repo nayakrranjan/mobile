@@ -611,18 +611,37 @@ class NowPlayingWidgetProviderTest {
             return attrs
         }
 
+        fun parseDpValue(raw: String?): Float? {
+            val trimmed = raw?.trim() ?: return null
+            val numeric = when {
+                trimmed.endsWith("dip") -> trimmed.removeSuffix("dip")
+                trimmed.endsWith("dp") -> trimmed.removeSuffix("dp")
+                else -> return null
+            }
+            return numeric.trim().toFloatOrNull()
+        }
+
         val wideAttrs = parseTargetCellAttrs(R.xml.widget_now_playing_4x2_info)
         val compactAttrs = parseTargetCellAttrs(R.xml.widget_now_playing_2x2_info)
         assertEquals("4", wideAttrs["targetCellWidth"])
         assertEquals("1", wideAttrs["targetCellHeight"])
-        assertEquals("96dp", wideAttrs["minHeight"])
-        assertEquals("96dp", wideAttrs["minResizeHeight"])
+        assertEquals(96f, parseDpValue(wideAttrs["minHeight"]) ?: -1f, 0.01f)
+        assertEquals(96f, parseDpValue(wideAttrs["minResizeHeight"]) ?: -1f, 0.01f)
         assertEquals("2", compactAttrs["targetCellWidth"])
         assertEquals("1", compactAttrs["targetCellHeight"])
-        assertEquals("96dp", compactAttrs["minHeight"])
-        assertEquals("96dp", compactAttrs["minResizeHeight"])
+        assertEquals(96f, parseDpValue(compactAttrs["minHeight"]) ?: -1f, 0.01f)
+        assertEquals(96f, parseDpValue(compactAttrs["minResizeHeight"]) ?: -1f, 0.01f)
 
         if (wideInfo != null && compactInfo != null) {
+            val expectedPx = android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_DIP,
+                96f,
+                context.resources.displayMetrics,
+            )
+            assertEquals(expectedPx, wideInfo.minHeight.toFloat(), 1f)
+            assertEquals(expectedPx, wideInfo.minResizeHeight.toFloat(), 1f)
+            assertEquals(expectedPx, compactInfo.minHeight.toFloat(), 1f)
+            assertEquals(expectedPx, compactInfo.minResizeHeight.toFloat(), 1f)
             assertEquals(R.layout.widget_now_playing_4x2, wideInfo.initialLayout)
             assertEquals(R.layout.widget_now_playing_2x2, compactInfo.initialLayout)
         }
