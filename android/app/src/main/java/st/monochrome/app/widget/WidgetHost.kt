@@ -176,9 +176,10 @@ class WidgetHost internal constructor(
         }
         if (shouldSkip) return
 
+        val renderer = remoteViewsRenderer
         val sharedViews: RemoteViews? = when {
-            remoteViewsRenderer != null -> runCatching {
-                remoteViewsRenderer.invoke(size, rendered.displayState, rendered.artwork)
+            renderer != null -> runCatching {
+                renderer(size, rendered.displayState, rendered.artwork)
             }.getOrNull() ?: return
             size == WidgetSize.SIZE_2X2 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> runCatching {
                 WidgetRenderer.renderResponsive(size = size, context = context, state = rendered.displayState, artwork = rendered.artwork)
@@ -198,21 +199,22 @@ class WidgetHost internal constructor(
                     }
                 }
                 if (superseded) return
-                val views = sharedViews ?: run {
+                val views = if (sharedViews != null) {
+                    sharedViews
+                } else {
                     val isLandscape = context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
                     val options = explicitOptions ?: runCatching { widgetOptionsLookup(widgetId) }.getOrNull()
                     val layoutId = WidgetRenderer.selectWideLayout(options, isLandscape)
-                    preApi31WideByLayout?.getOrPut(layoutId) {
-                        runCatching {
-                            WidgetRenderer.renderResponsive(
-                                context = context,
-                                size = size,
-                                state = rendered.displayState,
-                                artwork = rendered.artwork,
-                                options = options,
-                            )
-                        }.getOrNull() ?: continue
-                    } ?: continue
+                    val cache = preApi31WideByLayout ?: continue
+                    cache[layoutId] ?: runCatching {
+                        WidgetRenderer.renderResponsive(
+                            context = context,
+                            size = size,
+                            state = rendered.displayState,
+                            artwork = rendered.artwork,
+                            options = options,
+                        )
+                    }.getOrNull()?.also { cache[layoutId] = it } ?: continue
                 }
                 // Isolate launcher/Binder failures per widget instance so remaining widgets still update.
                 val updated = runCatching { widgetUpdater(widgetId, views) }.isSuccess
