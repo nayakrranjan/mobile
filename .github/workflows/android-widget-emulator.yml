@@ -202,6 +202,10 @@ jobs:
         run: |
           ./gradlew assembleDebug --no-daemon --stacktrace
           APK_FILE="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "::error::Fallback assembleDebug produced no APK file"
+            exit 1
+          fi
           echo "APK_PATH=$(pwd)/$APK_FILE" >> "$GITHUB_ENV"
           echo "APK_SOURCE=fallback-build:${{ github.sha }}" >> "$GITHUB_ENV"
 
@@ -210,6 +214,8 @@ jobs:
           BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
           ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
           {
+            echo "APK_GIT_HEAD=$(git rev-parse HEAD)"
+            echo "NEED_FALLBACK=${NEED_FALLBACK:-false}"
             echo "APK_SOURCE=$APK_SOURCE"
             echo "APK_PATH=$APK_PATH"
             echo "--- SHA256 ---"

@@ -899,7 +899,7 @@ def add_widget_from_picker(
             screencap(out_dir, f"ws-after-{tag}-a{idx}.png")
             ws_widgets = collect_workspace_widgets(home_after)
             diag_log.append(f"Attempt {idx} workspace AppWidgetHostView nodes: {ws_widgets}")
-            if ws_widgets or has_text(home_after, "Nothing playing") or has_text(home_after, "Tap to open Monochrome"):
+            if ws_widgets or has_text(home_after, "Nothing playing") or has_text(home_after, "Tap to open"):
                 return True, {
                     "added": added_list,
                     "after_widgets": after_widgets,
@@ -1261,13 +1261,13 @@ def main() -> int:
     else:
         record("Widget provider discovery", "FAIL", f"wide={has_wide_prov}, compact={has_compact_prov}")
 
-    # 4. Place both 4x2 and 2x2 widgets on Home workspace
+    # 4. Place both 4x1 (targetCellHeight=1) and 2x1 (targetCellHeight=1) widgets on Home workspace
     wide_added, wide_info = add_widget_from_picker(
         out_dir,
         "Now Playing",
         "NowPlayingWideWidgetProvider",
         span_cols=4,
-        span_rows=2,
+        span_rows=1,
         preferred_points=[(540, 780)],
         tag="wide",
         diag_log=placement_diag,
@@ -1278,8 +1278,8 @@ def main() -> int:
         "Now Playing Artwork",
         "NowPlayingCompactWidgetProvider",
         span_cols=2,
-        span_rows=2,
-        preferred_points=[(540, 1320)],
+        span_rows=1,
+        preferred_points=[(270, 1450)],
         tag="compact",
         diag_log=placement_diag,
     )
@@ -1517,34 +1517,108 @@ def main() -> int:
             required=False,
         )
 
-        # Optional: Widget resizing investigation (capture 4x1 wide proportions if handles respond)
-        resize_ok = False
-        try:
-            home_pre_resize = go_home_ready(out_dir, "ui-before-resize.xml")
-            w_list = [w for w in collect_workspace_widgets(home_pre_resize) if classify_workspace_widget(w) == "wide"]
-            if w_list:
-                rx, ry = center(w_list[0]["bounds"])
-                adb(["shell", "input", "swipe", str(rx), str(ry), str(rx), str(ry), "1000"])
+        # Verify empty state rendering on both wide and compact widgets cleanly
+        empty_home = go_home_ready(out_dir, "ui-empty-state.xml")
+        empty_widgets = collect_workspace_widgets(empty_home)
+        wide_empty_ok = any(
+            classify_workspace_widget(w) == "wide"
+            and "nothing playing" in " | ".join(w.get("texts", [])).lower()
+            and "tap to open monochrome" in " | ".join(w.get("texts", [])).lower()
+            for w in empty_widgets
+        )
+        compact_empty_ok = any(
+            classify_workspace_widget(w) == "compact"
+            and "nothing playing" in " | ".join(w.get("texts", [])).lower()
+            and "tap to open" in " | ".join(w.get("texts", [])).lower()
+            and "monochrome" not in " | ".join(w.get("texts", [])).lower()
+            for w in empty_widgets
+        )
+        screencap(out_dir, "09b-empty-state.png")
+        record(
+            "Empty state subtitle parity",
+            "PASS" if (wide_empty_ok and compact_empty_ok) else "FAIL",
+            f"wide_empty_ok={wide_empty_ok}, compact_empty_ok={compact_empty_ok}, widgets={empty_widgets}",
+            required=False,
+        )
+
+        # Verify actual vertical widget resizing (confirming same widget ID + bounds + options delta)
+        def extract_widget_dumpsys_options(aw_text: str, widget_id: int) -> str:
+            for line in aw_text.splitlines():
+                if f"id={widget_id}" in line or f"appWidgetId={widget_id}" in line or f" {widget_id}:" in line:
+                    return line.strip()
+            return "not_found"
+
+        def resize_widget_vertically(kind: str, tag: str, shot_name: str) -> tuple[bool, str]:
+            home_pre = go_home_ready(out_dir, f"ui-before-resize-{tag}.xml")
+            targets = [w for w in collect_workspace_widgets(home_pre) if classify_workspace_widget(w) == kind]
+            if not targets:
+                return False, f"no {kind} widget on workspace"
+            aw_before = dumpsys_appwidget()
+            (out_dir / f"appwidget-before-resize-{tag}.txt").write_text(aw_before, encoding="utf-8")
+            ids_before = get_bound_widget_ids(aw_before)[kind]
+            if not ids_before:
+                return False, f"no bound {kind} widget ID in AppWidgetService"
+            target_id = ids_before[0]
+            opts_before = extract_widget_dumpsys_options(aw_before, target_id)
+            before_b = targets[0]["bounds"]
+            before_h = before_b[3] - before_b[1]
+            rx, ry = center(before_b)
+            adb(["shell", "input", "swipe", str(rx), str(ry), str(rx), str(ry), "1100"])
+            time.sleep(0.6)
+            resize_ui = dump_ui(out_dir, f"ui-resize-handles-{tag}.xml")
+            bhandle = find_node(resize_ui, res_id_contains="widget_resize_bottom_handle")
+            thandle = find_node(resize_ui, res_id_contains="widget_resize_top_handle")
+            for label, handle, delta_y in [
+                ("bottom_grow", bhandle, 480),
+                ("bottom_shrink", bhandle, -480),
+                ("top_grow", thandle, -480),
+            ]:
+                if handle is None:
+                    continue
+                hx, hy = center(handle[1])
+                ty = max(220, min(2020, hy + delta_y))
+                adb(["shell", "input", "draganddrop", str(hx), str(hy), str(hx), str(ty), "1600"])
+                time.sleep(0.7)
+                adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
+                after_ui = go_home_ready(out_dir, f"ui-after-resize-{tag}-{label}.xml")
+                aw_after = dumpsys_appwidget()
+                (out_dir / f"appwidget-after-resize-{tag}.txt").write_text(aw_after, encoding="utf-8")
+                ids_after = get_bound_widget_ids(aw_after)[kind]
+                opts_after = extract_widget_dumpsys_options(aw_after, target_id)
+                after_targets = [w for w in collect_workspace_widgets(after_ui) if classify_workspace_widget(w) == kind]
+                if after_targets and ids_after == ids_before:
+                    after_b = after_targets[0]["bounds"]
+                    after_h = after_b[3] - after_b[1]
+                    if abs(after_h - before_h) >= 150:
+                        screencap(out_dir, shot_name)
+                        return True, (
+                            f"id={target_id} (preserved={ids_after}), {label}: bounds {before_b} (h={before_h}) -> "
+                            f"{after_b} (h={after_h}), opts_before={opts_before!r}, opts_after={opts_after!r}"
+                        )
+                # Re-summon handles before next attempt if height did not change
+                adb(["shell", "input", "swipe", str(rx), str(ry), str(rx), str(ry), "1100"])
                 time.sleep(0.5)
-                resize_ui = dump_ui(out_dir, "ui-resize-handles.xml")
-                bhandle = find_node(resize_ui, res_id_contains="widget_resize_bottom_handle")
-                if bhandle is not None:
-                    hx, hy = center(bhandle[1])
-                    adb(["shell", "input", "draganddrop", str(hx), str(hy), str(hx), str(max(550, hy - 360)), "1200"])
-                    time.sleep(0.6)
-                    adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
-                    after_resize_ui = go_home_ready(out_dir, "ui-after-resize.xml")
-                    w_resized = [w for w in collect_workspace_widgets(after_resize_ui) if classify_workspace_widget(w) == "wide"]
-                    screencap(out_dir, "12-after-resize-4x1.png")
-                    if w_resized and (w_resized[0]["bounds"][3] - w_resized[0]["bounds"][1]) < (w_list[0]["bounds"][3] - w_list[0]["bounds"][1]) - 120:
-                        resize_ok = True
-                        aspect_diag.append(f"Resized wide bounds: {w_list[0]['bounds']} -> {w_resized[0]['bounds']}")
+                next_ui = dump_ui(out_dir, f"ui-resize-retry-{tag}-{label}.xml")
+                bhandle = find_node(next_ui, res_id_contains="widget_resize_bottom_handle")
+                thandle = find_node(next_ui, res_id_contains="widget_resize_top_handle")
+            adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
+            screencap(out_dir, shot_name)
+            return False, f"id={target_id}: no handle drag changed height >=150px from {before_b}"
+
+        wide_resize_ok, wide_resize_detail = False, "not run"
+        compact_resize_ok, compact_resize_detail = False, "not run"
+        try:
+            wide_resize_ok, wide_resize_detail = resize_widget_vertically("wide", "wide", "12-after-resize-wide.png")
+            compact_resize_ok, compact_resize_detail = resize_widget_vertically("compact", "compact", "12b-after-resize-compact.png")
+            aspect_diag.append(f"Wide resize result: ok={wide_resize_ok} ({wide_resize_detail})")
+            aspect_diag.append(f"Compact resize result: ok={compact_resize_ok} ({compact_resize_detail})")
         except Exception as exc:
+            wide_resize_detail = f"exception: {exc}"
             aspect_diag.append(f"Optional resize exception: {exc}")
         record(
-            "Widget resizing (4x2 -> 4x1)",
-            "PASS" if resize_ok else "NOT TESTED",
-            "Captured resized 4x1 bounds in aspect-ratio-diagnostics.txt" if resize_ok else "Resize handle drag did not reduce widget height cleanly",
+            "Widget resizing (same widget ID + bounds + options)",
+            "PASS" if (wide_resize_ok and compact_resize_ok) else "NOT TESTED",
+            f"wide={wide_resize_detail}; compact={compact_resize_detail}",
             required=False,
         )
 
@@ -1560,7 +1634,7 @@ def main() -> int:
                 "Now Playing Artwork",
                 "NowPlayingCompactWidgetProvider",
                 span_cols=2,
-                span_rows=2,
+                span_rows=1,
                 preferred_points=[(643, 1665)],
                 tag="readd-compact",
                 diag_log=placement_diag,
@@ -1585,7 +1659,7 @@ def main() -> int:
                 "Now Playing",
                 "NowPlayingWideWidgetProvider",
                 span_cols=4,
-                span_rows=2,
+                span_rows=1,
                 preferred_points=[(540, 910)],
                 tag="readd-after-zero",
                 diag_log=placement_diag,
