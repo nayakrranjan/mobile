@@ -597,6 +597,7 @@ class WidgetActionDispatcherTest {
             val data = items.map { item ->
                 MediaItemData.Builder(item.mediaId)
                     .setMediaItem(item)
+                    .setIsSeekable(true)
                     .setDurationUs(180_000_000L)
                     .build()
             }

@@ -7,10 +7,10 @@ import android.net.Uri
 import st.monochrome.app.MainActivity
 
 enum class WidgetAction(val intentAction: String) {
-    TOGGLE_PLAY_PAUSE(ACTION_TOGGLE_PLAY_PAUSE),
-    PREVIOUS(ACTION_PREVIOUS),
-    NEXT(ACTION_NEXT),
-    TOGGLE_LIKE(ACTION_TOGGLE_LIKE),
+    TOGGLE_PLAY_PAUSE(WidgetActionIntents.ACTION_TOGGLE_PLAY_PAUSE),
+    PREVIOUS(WidgetActionIntents.ACTION_PREVIOUS),
+    NEXT(WidgetActionIntents.ACTION_NEXT),
+    TOGGLE_LIKE(WidgetActionIntents.ACTION_TOGGLE_LIKE),
     ;
 
     companion object {
