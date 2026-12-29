@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
@@ -68,6 +69,9 @@ class PlayerConnection(context: Context, private val library: Library) {
     val connect = (context.applicationContext as MonoApp).container.connect
     val party = (context.applicationContext as MonoApp).container.party
 
+    private val _connected = MutableStateFlow(false)
+    val connected: StateFlow<Boolean> = _connected.asStateFlow()
+
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = combine(_state, connect.status, connect.casting, party.following) { local, s, c, following ->
         s.remote?.takeIf { it.track != null && !following }?.let(::remoteState)?.copy(buffering = c != null && (c.connecting || c.buffering)) ?: local
@@ -79,14 +83,18 @@ class PlayerConnection(context: Context, private val library: Library) {
         val app = context.applicationContext
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         scope.launch {
-            val c = MediaController.Builder(context, token).buildAsync().await()
-            controller = c
-            c.addListener(object : Player.Listener {
-                override fun onEvents(player: Player, events: Player.Events) = sync()
-            })
-            sync()
-            pending.forEach { it(c) }
-            pending.clear()
+            try {
+                val c = MediaController.Builder(context, token).buildAsync().await()
+                controller = c
+                c.addListener(object : Player.Listener {
+                    override fun onEvents(player: Player, events: Player.Events) = sync()
+                })
+                sync()
+                pending.forEach { it(c) }
+                pending.clear()
+            } finally {
+                _connected.value = true
+            }
         }
     }
 
@@ -333,15 +341,7 @@ class PlayerConnection(context: Context, private val library: Library) {
         if (!routed("toggle")) toggleLocal()
     }
 
-    private fun toggleLocal() = withController { c ->
-        if (c.playerError != null) {
-            c.prepare()
-            c.play()
-        } else if (c.isPlaying || c.playWhenReady) c.pause() else {
-            if (c.playbackState == Player.STATE_ENDED) c.seekTo(c.currentMediaItemIndex, 0)
-            c.play()
-        }
-    }
+    private fun toggleLocal() = withController { LocalPlaybackCommands.toggle(it) }
 
     fun next() {
         if (party.blocked()) return
@@ -353,8 +353,8 @@ class PlayerConnection(context: Context, private val library: Library) {
         if (!routed("previous")) previousLocal()
     }
 
-    private fun previousLocal() = withController { c ->
-        if (c.currentPosition > 3000 || !c.hasPreviousMediaItem()) c.seekTo(0) else c.seekToPreviousMediaItem()
+    private fun previousLocal() = withController {
+        LocalPlaybackCommands.previous(it, restartIfWithinTrack = true)
     }
 
     fun seekTo(ms: Long) {
