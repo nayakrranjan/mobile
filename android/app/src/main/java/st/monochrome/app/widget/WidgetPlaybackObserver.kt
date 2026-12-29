@@ -196,9 +196,16 @@ class WidgetPlaybackObserver internal constructor(
     private val _renderedState = MutableStateFlow<WidgetRenderedState?>(null)
     val renderedState: StateFlow<WidgetRenderedState?> = _renderedState.asStateFlow()
 
+    enum class InitialRestoreOutcome {
+        RESTORED,
+        ABSENT,
+        FAILED,
+    }
+
     // Player lifecycle state protected by lifecycleLock + monotonic lifecycleGeneration.
     private val lifecycleLock = Any()
     private var lifecycleGeneration = 0L
+    private var awaitingRestoreGeneration = 0L
     private var activePlayer: Player? = null
     private var registeredPlayer: Player? = null
     private var registeredListener: Player.Listener? = null
@@ -276,14 +283,19 @@ class WidgetPlaybackObserver internal constructor(
         }
     }
 
-    fun attachPlayer(player: Player) {
+    fun attachPlayer(player: Player, awaitInitialRestore: Boolean = false) {
         val attachGen = synchronized(lifecycleLock) {
             if (released) return
             if (activePlayer === player) {
+                if (!awaitInitialRestore) {
+                    awaitingRestoreGeneration = 0L
+                }
                 lifecycleGeneration
             } else {
                 activePlayer = player
-                ++lifecycleGeneration
+                val nextGen = ++lifecycleGeneration
+                awaitingRestoreGeneration = if (awaitInitialRestore) nextGen else 0L
+                nextGen
             }
         }
         runOnPlayerLooper(player) {
@@ -318,11 +330,46 @@ class WidgetPlaybackObserver internal constructor(
         }
     }
 
+    /**
+     * Signals that [PlaybackService] finished its initial startup resume restoration attempt.
+     *
+     * - [InitialRestoreOutcome.RESTORED] or [InitialRestoreOutcome.ABSENT] clears transient
+     *   startup suppression and applies the current player state.
+     * - [InitialRestoreOutcome.FAILED] preserves any valid persisted snapshot without marking
+     *   the queue cleared until a subsequent active queue appears and is later emptied.
+     */
+    fun completeInitialRestore(player: Player, outcome: InitialRestoreOutcome) {
+        runOnPlayerLooper(player) {
+            val shouldApply = synchronized(lifecycleLock) {
+                if (released || activePlayer !== player || registeredPlayer !== player) {
+                    false
+                } else {
+                    when (outcome) {
+                        InitialRestoreOutcome.RESTORED,
+                        InitialRestoreOutcome.ABSENT -> {
+                            awaitingRestoreGeneration = 0L
+                            true
+                        }
+                        InitialRestoreOutcome.FAILED -> {
+                            // Keep awaitingRestoreGeneration armed while empty so stray init events
+                            // do not wipe a persisted widget snapshot; real playback clears it.
+                            true
+                        }
+                    }
+                }
+            }
+            if (shouldApply) {
+                applyPlayerSnapshot(player)
+            }
+        }
+    }
+
     fun detachPlayer(player: Player) {
         val toDetach = synchronized(lifecycleLock) {
             if (activePlayer !== player && registeredPlayer !== player) return
             if (activePlayer === player) {
                 activePlayer = null
+                awaitingRestoreGeneration = 0L
                 lifecycleGeneration++
             }
             if (registeredPlayer === player && registeredListener != null) {
@@ -344,6 +391,7 @@ class WidgetPlaybackObserver internal constructor(
         val toDetach = synchronized(lifecycleLock) {
             released = true
             activePlayer = null
+            awaitingRestoreGeneration = 0L
             lifecycleGeneration++
             if (registeredPlayer != null && registeredListener != null) {
                 val pair = registeredPlayer!! to registeredListener!!
@@ -423,11 +471,16 @@ class WidgetPlaybackObserver internal constructor(
 
     private fun applyPlayerSnapshot(player: Player) {
         val snapshot = readPlayerSnapshot(player)
-        resumeGeneration++
-        resumeLoadJob?.cancel()
-        resumeLoadJob = null
         when (snapshot) {
             is LocalPlayerSnapshot.Active -> {
+                synchronized(lifecycleLock) {
+                    if (activePlayer === player) {
+                        awaitingRestoreGeneration = 0L
+                    }
+                }
+                resumeGeneration++
+                resumeLoadJob?.cancel()
+                resumeLoadJob = null
                 val widgetsActive = _widgetsPresent.value
                 if (widgetsActive) {
                     resumeLoaded = true
@@ -442,6 +495,18 @@ class WidgetPlaybackObserver internal constructor(
                 }
             }
             LocalPlayerSnapshot.Empty -> {
+                val suppressingInitialEmpty = synchronized(lifecycleLock) {
+                    activePlayer === player && awaitingRestoreGeneration == lifecycleGeneration && lifecycleGeneration != 0L
+                }
+                if (suppressingInitialEmpty) {
+                    if (_widgetsPresent.value) {
+                        ensureResumeLoaded()
+                    }
+                    return
+                }
+                resumeGeneration++
+                resumeLoadJob?.cancel()
+                resumeLoadJob = null
                 resumeLoaded = true
                 _localState.value = LocalObservationState(
                     local = LocalPlayerSnapshot.Empty,

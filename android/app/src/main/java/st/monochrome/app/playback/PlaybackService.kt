@@ -26,10 +26,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import st.monochrome.app.AppContainer
 import st.monochrome.app.MainActivity
 import st.monochrome.app.MonoApp
 import st.monochrome.app.data.RadioSession
 import st.monochrome.app.data.SessionRequiredException
+import st.monochrome.app.widget.WidgetPlaybackObserver
 
 class PlaybackService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
@@ -47,6 +49,7 @@ class PlaybackService : MediaLibraryService() {
     private var autoFailedFor: String? = null
     private var lastIndex = 0
     private var skips = 0
+    private var destroyed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -78,7 +81,8 @@ class PlaybackService : MediaLibraryService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         mixSink.attach(player.playbackLooper)
-        container.widgetObserver.attachPlayer(player)
+        container.widgetObserver.attachPlayer(player, awaitInitialRestore = true)
+        restoreInitialQueue(container)
 
         watch = QueueWatch(player, container, scope)
         nextLoader = NextLoader(this, player, container, dataSource, scope)
@@ -246,6 +250,29 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun restoreInitialQueue(container: AppContainer) {
+        scope.launch {
+            restoreInitialQueueIfUnmodified(
+                player = player,
+                loadOutcome = { withContext(Dispatchers.IO) { ResumeQueue.loadOutcome(this@PlaybackService) } },
+                applySavedQueue = { saved ->
+                    val q = container.streaming.now
+                    player.shuffleModeEnabled = saved.shuffle
+                    player.repeatMode = saved.repeat
+                    player.setMediaItems(
+                        saved.items.map { it.track.toMediaItem(q, it.source, it.from) },
+                        saved.index,
+                        saved.positionMs,
+                    )
+                },
+                onCompleted = { outcome ->
+                    container.widgetObserver.completeInitialRestore(player, outcome)
+                },
+                isDestroyed = { destroyed },
+            )
+        }
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -253,6 +280,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         (application as MonoApp).container.widgetObserver.detachPlayer(player)
         sync?.detach()
         sync = null

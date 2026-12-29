@@ -87,18 +87,7 @@ class PlayerConnection(context: Context, private val library: Library) {
             sync()
             pending.forEach { it(c) }
             pending.clear()
-            restore(app, c)
         }
-    }
-
-    private suspend fun restore(context: Context, c: MediaController) {
-        if (c.mediaItemCount > 0) return
-        val saved = withContext(Dispatchers.IO) { ResumeQueue.load(context) } ?: return
-        if (c.mediaItemCount > 0 || !c.isConnected) return
-        val q = streaming.now
-        c.shuffleModeEnabled = saved.shuffle
-        c.repeatMode = saved.repeat
-        c.setMediaItems(saved.items.map { it.track.toMediaItem(q, it.source, it.from) }, saved.index, saved.positionMs)
     }
 
     private fun remoteState(p: ConnectPlayback): PlayerState {

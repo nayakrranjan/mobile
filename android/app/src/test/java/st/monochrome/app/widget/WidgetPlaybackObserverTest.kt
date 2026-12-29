@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -1115,6 +1116,359 @@ class WidgetPlaybackObserverTest {
             trackFile.delete()
             albumFile.delete()
         }
+    }
+
+    @Test
+    fun startupAwaitingRestoreLoadedTransitionsWithoutTransientEmptyFlash() {
+        val store = WidgetStateStore(context)
+        val savedTrack = WidgetDisplayState(
+            trackId = "saved-1",
+            title = "Persisted Song",
+            artist = "Saved Artist",
+            isPlaying = false,
+            source = WidgetPlaybackSource.RESUME,
+        )
+        store.write(savedTrack)
+        val persistLog = mutableListOf<String>()
+        val renderedTitles = mutableListOf<String?>()
+
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                when {
+                    state != null -> persistLog.add("write:${state.trackId}")
+                    clearedByEmpty -> persistLog.add("clear:empty")
+                    else -> persistLog.add("clear:none")
+                }
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setRenderSink { renderedTitles.add(it.displayState.title) }
+        observer.setWidgetsPresent(true)
+        pumpMain()
+        assertEquals("Persisted Song", observer.renderedState.value?.displayState?.title)
+
+        // PlaybackService creates empty ExoPlayer and attaches with awaitInitialRestore = true.
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+
+        assertFalse("Transient empty player during restore must not set cleared_by_empty", store.isClearedByEmpty())
+        assertFalse("Must not enqueue clear:empty during startup restore", "clear:empty" in persistLog)
+        assertFalse("Widget must not flash Nothing playing during restore", renderedTitles.any { it == null })
+        assertEquals(WidgetPlaybackSource.RESUME, observer.renderedState.value?.displayState?.source)
+
+        // PlaybackService finishes ResumeQueue load and populates player items.
+        player.setItems(listOf(mediaItem("saved-1", "Persisted Song", "Saved Artist", null)), index = 0, playing = false)
+        pumpMain()
+        observer.completeInitialRestore(player, WidgetPlaybackObserver.InitialRestoreOutcome.RESTORED)
+        pumpMain()
+
+        assertEquals("Persisted Song", observer.renderedState.value?.displayState?.title)
+        assertEquals(WidgetPlaybackSource.LOCAL, observer.renderedState.value?.displayState?.source)
+        assertFalse(renderedTitles.any { it == null })
+        observer.release()
+    }
+
+    @Test
+    fun startupAwaitingRestoreAbsentSettlesToEmptyAndPersistsInvalidation() {
+        val store = WidgetStateStore(context)
+        store.write(
+            WidgetDisplayState(
+                trackId = "stale-1",
+                title = "Old Song",
+                artist = "Old Artist",
+                source = WidgetPlaybackSource.RESUME,
+            ),
+        )
+        val persistLog = mutableListOf<String>()
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                when {
+                    state != null -> persistLog.add("write:${state.trackId}")
+                    clearedByEmpty -> persistLog.add("clear:empty")
+                    else -> persistLog.add("clear:none")
+                }
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+        assertEquals("Old Song", observer.renderedState.value?.displayState?.title)
+
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+        assertEquals("Old Song", observer.renderedState.value?.displayState?.title)
+        assertFalse(store.isClearedByEmpty())
+
+        observer.completeInitialRestore(player, WidgetPlaybackObserver.InitialRestoreOutcome.ABSENT)
+        pumpMain()
+
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+        assertTrue("clear:empty" in persistLog)
+        observer.release()
+    }
+
+    @Test
+    fun startupAwaitingRestoreFailedPreservesSnapshotUntilLaterQueueClear() {
+        val store = WidgetStateStore(context)
+        store.write(
+            WidgetDisplayState(
+                trackId = "saved-2",
+                title = "Protected Song",
+                artist = "Protected Artist",
+                source = WidgetPlaybackSource.RESUME,
+            ),
+        )
+        val persistLog = mutableListOf<String>()
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                when {
+                    state != null -> persistLog.add("write:${state.trackId}")
+                    clearedByEmpty -> persistLog.add("clear:empty")
+                    else -> persistLog.add("clear:none")
+                }
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+
+        // Resume read failure + stray empty notifications must preserve valid persisted snapshot.
+        observer.completeInitialRestore(player, WidgetPlaybackObserver.InitialRestoreOutcome.FAILED)
+        pumpMain()
+        player.forceNotify()
+        pumpMain()
+
+        assertEquals("Protected Song", observer.renderedState.value?.displayState?.title)
+        assertEquals(WidgetPlaybackSource.RESUME, observer.renderedState.value?.displayState?.source)
+        assertFalse(store.isClearedByEmpty())
+        assertFalse("clear:empty" in persistLog)
+
+        // Once a real active track plays and is then genuinely emptied, clear:empty must persist.
+        player.setItems(listOf(mediaItem("live-1", "Live Song", "Artist", null)), index = 0, playing = true)
+        pumpMain()
+        assertEquals("Live Song", observer.renderedState.value?.displayState?.title)
+
+        player.setItems(emptyList(), index = 0, playing = false)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+        observer.release()
+    }
+
+    @Test
+    fun startupServiceRecreationPreservesPersistedResumeUntilNewPlayerRestores() {
+        val store = WidgetStateStore(context)
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        // First service session plays Track 1 and persists snapshot.
+        val player1 = TestPlayer().apply {
+            setItems(listOf(mediaItem("t1", "Track 1", "Artist 1", null)), index = 0, playing = false)
+        }
+        observer.attachPlayer(player1, awaitInitialRestore = true)
+        pumpMain()
+        assertEquals("Track 1", observer.renderedState.value?.displayState?.title)
+
+        // Service stops and detaches player1 -> RESUME fallback remains rendered.
+        observer.detachPlayer(player1)
+        pumpMain()
+        assertEquals("Track 1", observer.renderedState.value?.displayState?.title)
+        assertEquals(WidgetPlaybackSource.RESUME, observer.renderedState.value?.displayState?.source)
+
+        // Service recreates with empty player2 awaiting restore -> still no flash to Empty.
+        val player2 = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player2, awaitInitialRestore = true)
+        pumpMain()
+        assertEquals("Track 1", observer.renderedState.value?.displayState?.title)
+        assertFalse(store.isClearedByEmpty())
+
+        player2.setItems(listOf(mediaItem("t1", "Track 1", "Artist 1", null)), index = 0, playing = false)
+        pumpMain()
+        observer.completeInitialRestore(player2, WidgetPlaybackObserver.InitialRestoreOutcome.RESTORED)
+        pumpMain()
+        assertEquals(WidgetPlaybackSource.LOCAL, observer.renderedState.value?.displayState?.source)
+        observer.release()
+    }
+
+    @Test
+    fun genuineLiveQueueClearInvalidatesPersistedState() {
+        val store = WidgetStateStore(context)
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty ->
+                WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty)
+            },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        val player = TestPlayer().apply {
+            setItems(listOf(mediaItem("t9", "Live Track", "Artist", null)), index = 0, playing = true)
+        }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+        assertEquals("Live Track", observer.renderedState.value?.displayState?.title)
+
+        player.setItems(emptyList(), index = 0, playing = false)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+        observer.release()
+    }
+
+    @Test
+    fun delayedRestorationDoesNotOverwriteUserQueueOrTriggerAutoplay() {
+        val store = WidgetStateStore(context)
+        store.write(
+            WidgetDisplayState(
+                trackId = "old-saved",
+                title = "Old Saved Track",
+                artist = "Old Artist",
+                isPlaying = false,
+                source = WidgetPlaybackSource.RESUME,
+            ),
+        )
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty -> WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty) },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+
+        // User initiates a new queue while initial restore is still in flight; player.playWhenReady stays controlled cleanly.
+        player.setItems(listOf(mediaItem("user-z", "User Picked Track", "User Artist", null)), index = 0, playing = false)
+        pumpMain()
+        assertFalse("Restoring or holding queue must not unexpectedly set playWhenReady", player.playWhenReady)
+
+        // Completion from initial restore observes the active queue without reverting to Old Saved Track.
+        observer.completeInitialRestore(player, WidgetPlaybackObserver.InitialRestoreOutcome.RESTORED)
+        pumpMain()
+        assertEquals("user-z", observer.renderedState.value?.displayState?.trackId)
+        assertEquals("User Picked Track", observer.renderedState.value?.displayState?.title)
+        assertEquals(WidgetPlaybackSource.LOCAL, observer.renderedState.value?.displayState?.source)
+        assertFalse(player.playWhenReady)
+        observer.release()
+    }
+
+    @Test
+    fun serviceDestructionInvalidatesPendingCompleteInitialRestoreCallback() {
+        val store = WidgetStateStore(context)
+        store.write(
+            WidgetDisplayState(
+                trackId = "saved-destroy",
+                title = "Saved Track",
+                artist = "Saved Artist",
+                source = WidgetPlaybackSource.RESUME,
+            ),
+        )
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty -> WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty) },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+
+        // Service is destroyed before restore finishes; late ABSENT callback for detached player must be ignored.
+        observer.detachPlayer(player)
+        pumpMain()
+        observer.completeInitialRestore(player, WidgetPlaybackObserver.InitialRestoreOutcome.ABSENT)
+        pumpMain()
+
+        assertFalse("Detached stale player must not mark cleared_by_empty", store.isClearedByEmpty())
+        assertEquals("Saved Track", observer.renderedState.value?.displayState?.title)
+        observer.release()
+    }
+
+    @Test
+    fun delayedRestorationDoesNotResurrectSavedQueueWhenUserSelectsAndClearsQueueInFlight() {
+        val store = WidgetStateStore(context)
+        store.write(
+            WidgetDisplayState(
+                trackId = "saved-old",
+                title = "Old Saved Track",
+                artist = "Old Artist",
+                source = WidgetPlaybackSource.RESUME,
+            ),
+        )
+        val observer = createObserver(
+            resumeLoader = { WidgetPlaybackObserver.loadResumeFallback(context) },
+            snapshotWriter = { state, clearedByEmpty -> WidgetPlaybackObserver.persistSnapshot(context, state, clearedByEmpty) },
+        )
+        observer.setWidgetsPresent(true)
+        pumpMain()
+
+        val player = TestPlayer().apply { setItems(emptyList(), index = 0, playing = false) }
+        observer.attachPlayer(player, awaitInitialRestore = true)
+        pumpMain()
+
+        val restoreGate = CompletableDeferred<st.monochrome.app.playback.ResumeLoadOutcome>()
+        val appliedSavedQueue = AtomicBoolean(false)
+        val savedQueue = st.monochrome.app.playback.SavedQueue(
+            items = emptyList(),
+            index = 0,
+            positionMs = 15_000L,
+            shuffle = false,
+            repeat = Player.REPEAT_MODE_OFF,
+        )
+
+        val restoreJob = scope.launch {
+            st.monochrome.app.playback.restoreInitialQueueIfUnmodified(
+                player = player,
+                loadOutcome = { restoreGate.await() },
+                applySavedQueue = {
+                    appliedSavedQueue.set(true)
+                    player.setItems(listOf(mediaItem("saved-old", "Old Saved Track", "Old Artist", null)), index = 0, playing = false)
+                },
+                onCompleted = { outcome ->
+                    observer.completeInitialRestore(player, outcome)
+                },
+            )
+        }
+        pumpMain()
+
+        // While ResumeQueue I/O is still suspended, user selects a queue and then clears it.
+        player.setItems(listOf(mediaItem("user-temp", "User Track", "User Artist", null)), index = 0, playing = true)
+        pumpMain()
+        assertEquals("User Track", observer.renderedState.value?.displayState?.title)
+
+        player.setItems(emptyList(), index = 0, playing = false)
+        pumpMain()
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+
+        // Delayed ResumeQueue I/O completes with old SavedQueue; guard must prevent resurrecting it.
+        restoreGate.complete(st.monochrome.app.playback.ResumeLoadOutcome.Loaded(savedQueue))
+        pumpMain()
+        assertTrue(restoreJob.isCompleted)
+        assertFalse("Delayed restore must not invoke applySavedQueue after user selected and cleared queue", appliedSavedQueue.get())
+        assertTrue("Player queue must remain empty", player.items.isEmpty())
+        assertEquals(WidgetDisplayState.EMPTY, observer.renderedState.value?.displayState)
+        assertTrue(store.isClearedByEmpty())
+        observer.release()
     }
 
     private fun createObserver(
