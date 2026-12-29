@@ -88,11 +88,30 @@ class MainActivityNavigationTest {
             resolveOpenPlayerAction(requestedOpen = true, playerActive = true, playerConnected = true, restoreSettled = true),
         )
 
+        // Restored/active playback inside PlaybackService while MediaController IPC has not yet delivered
+        // playerActive=true must continue waiting rather than dropping the open-player request.
+        assertEquals(
+            OpenPlayerAction.WAIT,
+            resolveOpenPlayerAction(
+                requestedOpen = true,
+                playerActive = false,
+                playerConnected = true,
+                restoreSettled = true,
+                hasLocalPlayback = true,
+            ),
+        )
+
         // Definitive empty queue, restore failure, and connection failure all settle restoreSettled=true
-        // with playerActive=false and consume without expanding.
+        // with playerActive=false and hasLocalPlayback=false, consuming without expanding.
         assertEquals(
             OpenPlayerAction.CONSUME_WITHOUT_EXPAND,
-            resolveOpenPlayerAction(requestedOpen = true, playerActive = false, playerConnected = true, restoreSettled = true),
+            resolveOpenPlayerAction(
+                requestedOpen = true,
+                playerActive = false,
+                playerConnected = true,
+                restoreSettled = true,
+                hasLocalPlayback = false,
+            ),
         )
     }
 }

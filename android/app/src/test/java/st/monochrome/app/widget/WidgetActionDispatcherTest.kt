@@ -11,6 +11,7 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
@@ -23,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -127,6 +129,7 @@ class WidgetActionDispatcherTest {
         assertTrue(dispatcher.executeForTest(action(WidgetAction.TOGGLE_PLAY_PAUSE, "t1")))
         assertEquals(2, player.prepareCount)
         assertTrue(player.playWhenReadyState)
+        assertEquals(listOf(true, false, false, true, true), client.waitFlags)
     }
 
     @Test
@@ -199,8 +202,10 @@ class WidgetActionDispatcherTest {
         assertEquals(0, serviceStarts.get())
 
         // Timeout during awaiting restore must still release the bound controller cleanly via NonCancellable.
-        val timeoutClient = FakeSessionClient(player)
-        observer.attachPlayer(player, awaitInitialRestore = true)
+        val timeoutPlayer = ActionTestPlayer()
+        timeoutPlayer.configure(listOf(mediaItem(sampleTrack("t1"))), index = 0)
+        val timeoutClient = FakeSessionClient(timeoutPlayer)
+        observer.attachPlayer(timeoutPlayer, awaitInitialRestore = true)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         val shortTimeoutDispatcher = WidgetActionDispatcher(
@@ -227,6 +232,7 @@ class WidgetActionDispatcherTest {
         }
         callbackFinished.await()
         assertEquals("Timed-out dispatch must still release session client", 1, timeoutClient.releaseCount)
+        assertFalse("Timed-out restore must not start playback", timeoutPlayer.playWhenReadyState)
 
         // Dispatch on an already-cancelled scope must still invoke receiver completion callback.
         val cancelledScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).apply { cancel() }
@@ -493,6 +499,7 @@ class WidgetActionDispatcherTest {
         while (!deferred.isCompleted && System.currentTimeMillis() < deadline) {
             mainShadow.idle()
             if (!deferred.isCompleted) {
+                mainShadow.idleFor(5, TimeUnit.MILLISECONDS)
                 Thread.sleep(5)
             }
         }
@@ -540,9 +547,11 @@ class WidgetActionDispatcherTest {
     private class FakeSessionClient(override val player: Player) : WidgetPlaybackSessionClient {
         var releaseCount = 0
             private set
+        val waitFlags = mutableListOf<Boolean>()
 
-        override suspend fun awaitDispatchBarrier() {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
+            waitFlags.add(waitForPlaybackStart)
+            yield()
         }
 
         override fun release() {
@@ -589,6 +598,10 @@ class WidgetActionDispatcherTest {
 
         fun setError(err: PlaybackException?) {
             error = err
+            if (err != null) {
+                pbState = Player.STATE_IDLE
+                playWhenReadyState = false
+            }
             invalidateState()
         }
 

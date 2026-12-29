@@ -149,7 +149,7 @@ class NowPlayingWidgetProviderTest {
     }
 
     @Test
-    fun bothWidgetSizesReceiveRemoteViewsAndAttachNoActionsInPhase4A() {
+    fun bothWidgetSizesReceiveRemoteViewsAndAttachActionsInPhase4B() {
         val observer = createObserver()
         val host = WidgetHost(context, observer)
         BaseNowPlayingWidgetProvider.testHostOverride = { host }
@@ -173,15 +173,17 @@ class NowPlayingWidgetProviderTest {
         assertEquals("Ventura", wideView.findViewById<TextView>(R.id.widget_title).text.toString())
         assertEquals("Vincen García", wideView.findViewById<TextView>(R.id.widget_artist).text.toString())
         assertEquals(View.VISIBLE, wideView.findViewById<View>(R.id.widget_btn_like).visibility)
-        assertFalse(wideView.findViewById<View>(R.id.widget_root).hasOnClickListeners())
-        assertFalse(wideView.findViewById<View>(R.id.widget_btn_play_pause).hasOnClickListeners())
-        assertFalse(wideView.findViewById<View>(R.id.widget_btn_like).hasOnClickListeners())
+        assertTrue(wideView.findViewById<View>(R.id.widget_root).hasOnClickListeners())
+        assertTrue(wideView.findViewById<View>(R.id.widget_btn_prev).hasOnClickListeners())
+        assertTrue(wideView.findViewById<View>(R.id.widget_btn_play_pause).hasOnClickListeners())
+        assertTrue(wideView.findViewById<View>(R.id.widget_btn_next).hasOnClickListeners())
+        assertTrue(wideView.findViewById<View>(R.id.widget_btn_like).hasOnClickListeners())
 
         assertEquals("Ventura", compactView.findViewById<TextView>(R.id.widget_title).text.toString())
         assertEquals("Vincen García", compactView.findViewById<TextView>(R.id.widget_artist).text.toString())
         assertNull(compactView.findViewById<View>(R.id.widget_controls_row))
         assertNull(compactView.findViewById<View>(R.id.widget_btn_like))
-        assertFalse(compactView.findViewById<View>(R.id.widget_root).hasOnClickListeners())
+        assertTrue(compactView.findViewById<View>(R.id.widget_root).hasOnClickListeners())
 
         observer.release()
     }
