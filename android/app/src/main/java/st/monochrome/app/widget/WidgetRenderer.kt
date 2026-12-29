@@ -182,7 +182,7 @@ object WidgetRenderer {
         views.setTextViewText(R.id.widget_artist, spec.artist)
         views.setTextColor(R.id.widget_artist, spec.artistColorArgb)
 
-        actions?.openPlayer?.let { views.setOnClickPendingIntent(R.id.widget_root, it) }
+        views.setOnClickPendingIntent(R.id.widget_root, actions?.openPlayer)
 
         when (size) {
             WidgetSize.SIZE_4X2 -> renderWide(views, spec, palette, artwork.bitmap, actions)

@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handle(intent)
     }
 
@@ -88,7 +89,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handle(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_OPEN_PLAYER, false) == true) vm.openPlayer.value = true
+        applyOpenPlayerExtra(intent, vm.openPlayer)
         val uri = intent?.data ?: return
         intent.data = null
         if (vm.container.account.handleCallback(uri)) return
@@ -98,5 +99,12 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "open_player"
+
+        internal fun applyOpenPlayerExtra(intent: Intent?, openPlayer: MutableStateFlow<Boolean>): Boolean {
+            if (intent?.hasExtra(EXTRA_OPEN_PLAYER) != true) return false
+            openPlayer.value = intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)
+            intent.removeExtra(EXTRA_OPEN_PLAYER)
+            return true
+        }
     }
 }

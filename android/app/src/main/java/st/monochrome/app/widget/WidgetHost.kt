@@ -28,12 +28,16 @@ class WidgetHost internal constructor(
     private val widgetOptionsLookup: (Int) -> Bundle? = { widgetId ->
         AppWidgetManager.getInstance(context)?.getAppWidgetOptions(widgetId)
     },
+    private val actionIntentsFactory: ((WidgetSize, WidgetDisplayState) -> WidgetActionPendingIntents?)? = null,
 ) {
     constructor(context: Context, observer: WidgetPlaybackObserver) : this(
         context = context.applicationContext,
         observer = observer,
         wideComponent = ComponentName(context.applicationContext, NowPlayingWideWidgetProvider::class.java),
         compactComponent = ComponentName(context.applicationContext, NowPlayingCompactWidgetProvider::class.java),
+        actionIntentsFactory = { size, state ->
+            WidgetActionIntents.forState(context.applicationContext, size, state)
+        },
     )
 
     private val stateLock = Any()
@@ -43,6 +47,10 @@ class WidgetHost internal constructor(
     private var latestAuthoritativeRender: WidgetRenderedState? = null
     private var latestDeliveredSeq = -1L
     private val latestDeliveredIds = HashSet<Int>()
+
+    fun hasInstalledWidgets(): Boolean =
+        installedIds(wideComponent, emptySet(), null).isNotEmpty() ||
+            installedIds(compactComponent, emptySet(), null).isNotEmpty()
 
     /**
      * Reconciles widget presence across both provider components and toggles [WidgetPlaybackObserver]
@@ -177,12 +185,23 @@ class WidgetHost internal constructor(
         if (shouldSkip) return
 
         val renderer = remoteViewsRenderer
+        val actions = if (renderer == null) {
+            actionIntentsFactory?.invoke(size, rendered.displayState)
+        } else {
+            null
+        }
         val sharedViews: RemoteViews? = when {
             renderer != null -> runCatching {
                 renderer(size, rendered.displayState, rendered.artwork)
             }.getOrNull() ?: return
             size == WidgetSize.SIZE_2X2 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> runCatching {
-                WidgetRenderer.renderResponsive(size = size, context = context, state = rendered.displayState, artwork = rendered.artwork)
+                WidgetRenderer.renderResponsive(
+                    size = size,
+                    context = context,
+                    state = rendered.displayState,
+                    artwork = rendered.artwork,
+                    actions = actions,
+                )
             }.getOrNull() ?: return
             else -> null
         }
@@ -212,6 +231,7 @@ class WidgetHost internal constructor(
                             size = size,
                             state = rendered.displayState,
                             artwork = rendered.artwork,
+                            actions = actions,
                             options = options,
                         )
                     }.getOrNull()?.also { cache[layoutId] = it } ?: continue

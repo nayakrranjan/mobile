@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -153,6 +154,24 @@ private enum class Tab(@StringRes val label: Int, val icon: ImageVector, val sel
     Library(R.string.tab_library, Icons.AutoMirrored.Rounded.QueueMusic, Icons.AutoMirrored.Rounded.QueueMusic),
 }
 
+internal enum class OpenPlayerAction {
+    WAIT,
+    EXPAND_AND_CONSUME,
+    CONSUME_WITHOUT_EXPAND,
+}
+
+internal fun resolveOpenPlayerAction(
+    requestedOpen: Boolean,
+    playerActive: Boolean,
+    playerConnected: Boolean,
+    restoreSettled: Boolean,
+): OpenPlayerAction = when {
+    !requestedOpen -> OpenPlayerAction.WAIT
+    playerActive -> OpenPlayerAction.EXPAND_AND_CONSUME
+    playerConnected && restoreSettled -> OpenPlayerAction.CONSUME_WITHOUT_EXPAND
+    else -> OpenPlayerAction.WAIT
+}
+
 @Composable
 fun MonoRoot(container: AppContainer, player: PlayerConnection, openPlayer: MutableStateFlow<Boolean>) {
     val nav = rememberNavController()
@@ -164,11 +183,22 @@ fun MonoRoot(container: AppContainer, player: PlayerConnection, openPlayer: Muta
     var toast by remember { mutableStateOf<Pair<String, Long>?>(null) }
     val accent by rememberAccent(playerState.current?.cover)
     val requestedOpen by openPlayer.collectAsStateWithLifecycle()
+    val playerConnected by player.connected.collectAsStateWithLifecycle()
+    val restoreSettled by container.widgetObserver.initialRestoreSettled.collectAsStateWithLifecycle()
 
-    LaunchedEffect(requestedOpen) {
-        if (requestedOpen) {
-            if (playerState.active) expanded = true
-            openPlayer.value = false
+    LaunchedEffect(requestedOpen, playerState.active, playerConnected, restoreSettled) {
+        when (resolveOpenPlayerAction(requestedOpen, playerState.active, playerConnected, restoreSettled)) {
+            OpenPlayerAction.EXPAND_AND_CONSUME -> {
+                expanded = true
+                openPlayer.value = false
+            }
+            OpenPlayerAction.CONSUME_WITHOUT_EXPAND -> {
+                withFrameNanos { }
+                if (!playerState.active) {
+                    openPlayer.value = false
+                }
+            }
+            OpenPlayerAction.WAIT -> Unit
         }
     }
     LaunchedEffect(playerState.active) { if (!playerState.active) expanded = false }

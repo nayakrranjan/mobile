@@ -102,6 +102,9 @@
             android:name=".data.UpdateReceiver"
             android:exported="false" />
         <receiver
+            android:name=".widget.WidgetActionReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".widget.NowPlayingWideWidgetProvider"
             android:exported="false"
             android:label="@string/widget_4x2_name">

@@ -4,7 +4,9 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.Player
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,8 +28,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import st.monochrome.app.data.Library
+import st.monochrome.app.data.Track
 import st.monochrome.app.data.artistLine
 import st.monochrome.app.data.cover
 import st.monochrome.app.data.likedIds
@@ -204,6 +209,16 @@ class WidgetPlaybackObserver internal constructor(
         FAILED,
     }
 
+    sealed interface AttachedPlayerInspection {
+        data object Detached : AttachedPlayerInspection
+        data object EmptyQueue : AttachedPlayerInspection
+        data class ActiveTrack(
+            val track: Track?,
+            val mediaId: String,
+            val playWhenReady: Boolean,
+        ) : AttachedPlayerInspection
+    }
+
     // Player lifecycle state protected by lifecycleLock + monotonic lifecycleGeneration.
     private val lifecycleLock = Any()
     private var lifecycleGeneration = 0L
@@ -212,6 +227,9 @@ class WidgetPlaybackObserver internal constructor(
     private var registeredPlayer: Player? = null
     private var registeredListener: Player.Listener? = null
     private var released = false
+    private var initialRestoreDeferred: CompletableDeferred<Boolean>? = null
+    private val _initialRestoreSettled = MutableStateFlow(true)
+    val initialRestoreSettled: StateFlow<Boolean> = _initialRestoreSettled.asStateFlow()
 
     // Observation & persistence state confined to scope / persistLock.
     private var observationJob: Job? = null
@@ -287,20 +305,36 @@ class WidgetPlaybackObserver internal constructor(
     }
 
     fun attachPlayer(player: Player, awaitInitialRestore: Boolean = false) {
+        var replacedDeferred: CompletableDeferred<Boolean>? = null
+        var immediateCompleteDeferred: CompletableDeferred<Boolean>? = null
         val attachGen = synchronized(lifecycleLock) {
             if (released) return
             if (activePlayer === player) {
                 if (!awaitInitialRestore) {
                     awaitingRestoreGeneration = 0L
+                    immediateCompleteDeferred = initialRestoreDeferred
+                    initialRestoreDeferred = null
+                    _initialRestoreSettled.value = true
                 }
                 lifecycleGeneration
             } else {
                 activePlayer = player
                 val nextGen = ++lifecycleGeneration
-                awaitingRestoreGeneration = if (awaitInitialRestore) nextGen else 0L
+                replacedDeferred = initialRestoreDeferred
+                if (awaitInitialRestore) {
+                    awaitingRestoreGeneration = nextGen
+                    initialRestoreDeferred = CompletableDeferred()
+                    _initialRestoreSettled.value = false
+                } else {
+                    awaitingRestoreGeneration = 0L
+                    initialRestoreDeferred = null
+                    _initialRestoreSettled.value = true
+                }
                 nextGen
             }
         }
+        replacedDeferred?.complete(false)
+        immediateCompleteDeferred?.complete(true)
         runOnPlayerLooper(player) {
             var prevToDetach: Pair<Player, Player.Listener>? = null
             val listenerToAdd: Player.Listener?
@@ -343,10 +377,14 @@ class WidgetPlaybackObserver internal constructor(
      */
     fun completeInitialRestore(player: Player, outcome: InitialRestoreOutcome) {
         runOnPlayerLooper(player) {
+            var completedDeferred: CompletableDeferred<Boolean>? = null
             val shouldApply = synchronized(lifecycleLock) {
                 if (released || activePlayer !== player || registeredPlayer !== player) {
                     false
                 } else {
+                    completedDeferred = initialRestoreDeferred
+                    initialRestoreDeferred = null
+                    _initialRestoreSettled.value = true
                     when (outcome) {
                         InitialRestoreOutcome.RESTORED,
                         InitialRestoreOutcome.ABSENT -> {
@@ -361,19 +399,62 @@ class WidgetPlaybackObserver internal constructor(
                     }
                 }
             }
+            completedDeferred?.complete(true)
             if (shouldApply) {
                 applyPlayerSnapshot(player)
             }
         }
     }
 
+    fun hasAttachedPlayer(): Boolean = synchronized(lifecycleLock) {
+        !released && activePlayer != null
+    }
+
+    suspend fun awaitInitialRestoreSettled(timeoutMs: Long = 3_000L): Boolean {
+        val (isReleased, player, deferred) = synchronized(lifecycleLock) {
+            Triple(released, activePlayer, initialRestoreDeferred)
+        }
+        if (isReleased || player == null) return false
+        if (deferred == null) return true
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+    }
+
+    suspend fun inspectAttachedPlayer(): AttachedPlayerInspection {
+        val player = synchronized(lifecycleLock) {
+            if (released) null else activePlayer
+        } ?: return AttachedPlayerInspection.Detached
+        return readOnPlayerLooper(player) { p ->
+            val stillAttached = synchronized(lifecycleLock) { !released && activePlayer === p }
+            if (!stillAttached) {
+                AttachedPlayerInspection.Detached
+            } else if (p.mediaItemCount == 0) {
+                AttachedPlayerInspection.EmptyQueue
+            } else {
+                val item = p.currentMediaItem
+                if (item == null) {
+                    AttachedPlayerInspection.EmptyQueue
+                } else {
+                    AttachedPlayerInspection.ActiveTrack(
+                        track = item.track,
+                        mediaId = item.track?.id ?: item.mediaId,
+                        playWhenReady = p.isPlaying || p.playWhenReady,
+                    )
+                }
+            }
+        } ?: AttachedPlayerInspection.Detached
+    }
+
     fun detachPlayer(player: Player) {
+        var settledDeferred: CompletableDeferred<Boolean>? = null
         val toDetach = synchronized(lifecycleLock) {
             if (activePlayer !== player && registeredPlayer !== player) return
             if (activePlayer === player) {
                 activePlayer = null
                 awaitingRestoreGeneration = 0L
                 lifecycleGeneration++
+                settledDeferred = initialRestoreDeferred
+                initialRestoreDeferred = null
+                _initialRestoreSettled.value = true
             }
             if (registeredPlayer === player && registeredListener != null) {
                 val pair = player to registeredListener!!
@@ -384,6 +465,7 @@ class WidgetPlaybackObserver internal constructor(
                 null
             }
         }
+        settledDeferred?.complete(false)
         _localState.update { it.copy(local = null) }
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
@@ -391,11 +473,15 @@ class WidgetPlaybackObserver internal constructor(
     }
 
     fun release() {
+        var settledDeferred: CompletableDeferred<Boolean>? = null
         val toDetach = synchronized(lifecycleLock) {
             released = true
             activePlayer = null
             awaitingRestoreGeneration = 0L
             lifecycleGeneration++
+            settledDeferred = initialRestoreDeferred
+            initialRestoreDeferred = null
+            _initialRestoreSettled.value = true
             if (registeredPlayer != null && registeredListener != null) {
                 val pair = registeredPlayer!! to registeredListener!!
                 registeredPlayer = null
@@ -405,6 +491,7 @@ class WidgetPlaybackObserver internal constructor(
                 null
             }
         }
+        settledDeferred?.complete(false)
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
         }
@@ -447,6 +534,22 @@ class WidgetPlaybackObserver internal constructor(
         }
     }
 
+    private suspend fun <T> readOnPlayerLooper(player: Player, block: (Player) -> T): T? {
+        val looper = player.applicationLooper
+        if (Looper.myLooper() == looper) {
+            return block(player)
+        }
+        return suspendCancellableCoroutine { continuation ->
+            val posted = Handler(looper).post {
+                if (!continuation.isActive) return@post
+                continuation.resume(block(player))
+            }
+            if (!posted && continuation.isActive) {
+                continuation.resume(null)
+            }
+        }
+    }
+
     private fun runOnPlayerLooper(player: Player, block: () -> Unit) {
         val looper = player.applicationLooper
         if (Looper.myLooper() == looper) {
@@ -476,11 +579,16 @@ class WidgetPlaybackObserver internal constructor(
         val snapshot = readPlayerSnapshot(player)
         when (snapshot) {
             is LocalPlayerSnapshot.Active -> {
+                var settledDeferred: CompletableDeferred<Boolean>? = null
                 synchronized(lifecycleLock) {
                     if (activePlayer === player) {
                         awaitingRestoreGeneration = 0L
+                        settledDeferred = initialRestoreDeferred
+                        initialRestoreDeferred = null
+                        _initialRestoreSettled.value = true
                     }
                 }
+                settledDeferred?.complete(true)
                 resumeGeneration++
                 resumeLoadJob?.cancel()
                 resumeLoadJob = null

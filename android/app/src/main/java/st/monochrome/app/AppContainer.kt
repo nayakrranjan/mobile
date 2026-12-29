@@ -108,6 +108,15 @@ class AppContainer(private val context: Context) {
 
     val widgetObserver = WidgetPlaybackObserver(context, connect, party, library, bridge.customCovers, scope)
     val widgetHost = WidgetHost(context, widgetObserver)
+    val widgetActionDispatcher = WidgetActionDispatcher(
+        context = context,
+        connect = connect,
+        party = party,
+        library = library,
+        widgetObserver = widgetObserver,
+        hasInstalledWidgets = widgetHost::hasInstalledWidgets,
+        scope = scope,
+    )
 
     init {
         scope.launch {
