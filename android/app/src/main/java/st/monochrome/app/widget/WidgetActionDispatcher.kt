@@ -96,7 +96,7 @@ class WidgetActionDispatcher internal constructor(
         toggleLike = { track -> library.toggleLike(track) },
         widgetObserver = widgetObserver,
         hasInstalledWidgets = hasInstalledWidgets,
-        sessionClientFactory = { connectMediaController(context.applicationContext) },
+        sessionClientFactory = { connectMediaController(context.applicationContext, widgetObserver) },
         resumeInspector = { inspectSavedResume(context.applicationContext) },
     )
 
@@ -335,12 +335,18 @@ class WidgetActionDispatcher internal constructor(
         private val controller: MediaController,
         private val mainDispatcher: CoroutineDispatcher,
         private val playbackStartWaitMs: Long,
+        private val awaitServiceOwnership: suspend (Long) -> Boolean,
     ) : WidgetPlaybackSessionClient {
         override val player: Player get() = controller
 
         override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
             if (waitForPlaybackStart) {
-                awaitPlaybackStarted()
+                awaitPlaybackStartAndOwnership(
+                    player = controller,
+                    mainDispatcher = mainDispatcher,
+                    awaitServiceOwnership = awaitServiceOwnership,
+                    timeoutMs = playbackStartWaitMs,
+                )
             }
             val handler = Handler(controller.applicationLooper)
             awaitLooperPass(handler)
@@ -350,43 +356,6 @@ class WidgetActionDispatcher internal constructor(
         override fun release() {
             controller.release()
         }
-
-        private suspend fun awaitPlaybackStarted() {
-            withTimeoutOrNull(playbackStartWaitMs) {
-                withContext(mainDispatcher) {
-                    if (isPlaybackStartSettled(controller)) return@withContext
-                    suspendCancellableCoroutine<Unit> { continuation ->
-                        val listener = object : Player.Listener {
-                            override fun onEvents(player: Player, events: Player.Events) {
-                                if (isPlaybackStartSettled(player) && continuation.isActive) {
-                                    controller.removeListener(this)
-                                    continuation.resume(Unit)
-                                }
-                            }
-                        }
-                        val appHandler = Handler(controller.applicationLooper)
-                        controller.addListener(listener)
-                        continuation.invokeOnCancellation {
-                            if (Looper.myLooper() == controller.applicationLooper) {
-                                controller.removeListener(listener)
-                            } else {
-                                appHandler.post { controller.removeListener(listener) }
-                            }
-                        }
-                        if (isPlaybackStartSettled(controller) && continuation.isActive) {
-                            controller.removeListener(listener)
-                            continuation.resume(Unit)
-                        }
-                    }
-                }
-            }
-        }
-
-        private fun isPlaybackStartSettled(player: Player): Boolean =
-            player.isPlaying ||
-                player.playerError != null ||
-                !player.playWhenReady ||
-                player.playbackState == Player.STATE_ENDED
 
         private suspend fun awaitLooperPass(handler: Handler) {
             suspendCancellableCoroutine { continuation ->
@@ -401,7 +370,59 @@ class WidgetActionDispatcher internal constructor(
         const val DEFAULT_COMMAND_TIMEOUT_MS = 5_000L
         const val DEFAULT_PLAYBACK_START_WAIT_MS = 3_500L
 
-        private suspend fun connectMediaController(context: Context): WidgetPlaybackSessionClient? {
+        internal suspend fun awaitPlaybackStartAndOwnership(
+            player: Player,
+            mainDispatcher: CoroutineDispatcher,
+            awaitServiceOwnership: suspend (Long) -> Boolean,
+            timeoutMs: Long = DEFAULT_PLAYBACK_START_WAIT_MS,
+        ): Boolean {
+            val startedMs = android.os.SystemClock.uptimeMillis()
+            withTimeoutOrNull(timeoutMs) {
+                withContext(mainDispatcher) {
+                    if (isPlaybackStartSettled(player)) return@withContext
+                    suspendCancellableCoroutine<Unit> { continuation ->
+                        val appHandler = Handler(player.applicationLooper)
+                        val listener = object : Player.Listener {
+                            override fun onEvents(p: Player, events: Player.Events) {
+                                if (isPlaybackStartSettled(p) && continuation.isActive) {
+                                    player.removeListener(this)
+                                    continuation.resume(Unit)
+                                }
+                            }
+                        }
+                        player.addListener(listener)
+                        continuation.invokeOnCancellation {
+                            if (Looper.myLooper() == player.applicationLooper) {
+                                player.removeListener(listener)
+                            } else {
+                                appHandler.post { player.removeListener(listener) }
+                            }
+                        }
+                        if (isPlaybackStartSettled(player) && continuation.isActive) {
+                            player.removeListener(listener)
+                            continuation.resume(Unit)
+                        }
+                    }
+                }
+            }
+            val shouldAwaitOwnership = withContext(mainDispatcher) {
+                player.isPlaying && player.playerError == null
+            }
+            if (!shouldAwaitOwnership) return false
+            val elapsedMs = (android.os.SystemClock.uptimeMillis() - startedMs).coerceAtLeast(0L)
+            val remainingMs = (timeoutMs - elapsedMs).coerceAtLeast(1L)
+            return awaitServiceOwnership(remainingMs)
+        }
+
+        private fun isPlaybackStartSettled(player: Player): Boolean =
+            player.isPlaying ||
+                player.playerError != null ||
+                player.playbackState == Player.STATE_ENDED
+
+        private suspend fun connectMediaController(
+            context: Context,
+            widgetObserver: WidgetPlaybackObserver,
+        ): WidgetPlaybackSessionClient? {
             val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
             val future = MediaController.Builder(context, token).buildAsync()
             val controller = try {
@@ -416,6 +437,9 @@ class WidgetActionDispatcher internal constructor(
                 controller = controller,
                 mainDispatcher = Dispatchers.Main,
                 playbackStartWaitMs = DEFAULT_PLAYBACK_START_WAIT_MS,
+                awaitServiceOwnership = { remainingMs ->
+                    widgetObserver.awaitPlaybackServiceOwnership(remainingMs)
+                },
             )
         }
 

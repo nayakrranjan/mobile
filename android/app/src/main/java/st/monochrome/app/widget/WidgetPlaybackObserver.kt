@@ -234,6 +234,15 @@ class WidgetPlaybackObserver internal constructor(
     val initialRestoreSettled: StateFlow<Boolean> = _initialRestoreSettled.asStateFlow()
     private val _hasLocalPlayback = MutableStateFlow(false)
     val hasLocalPlayback: StateFlow<Boolean> = _hasLocalPlayback.asStateFlow()
+    private var serviceStartedForPlayer = false
+    private var serviceStartedDeferred: CompletableDeferred<Boolean>? = null
+
+    private data class OwnershipWaitState(
+        val released: Boolean,
+        val player: Player?,
+        val started: Boolean,
+        val deferred: CompletableDeferred<Boolean>?,
+    )
 
     // Observation & persistence state confined to scope / persistLock.
     private var observationJob: Job? = null
@@ -311,6 +320,7 @@ class WidgetPlaybackObserver internal constructor(
     fun attachPlayer(player: Player, awaitInitialRestore: Boolean = false) {
         var replacedDeferred: CompletableDeferred<Boolean>? = null
         var immediateCompleteDeferred: CompletableDeferred<Boolean>? = null
+        var replacedServiceDeferred: CompletableDeferred<Boolean>? = null
         val attachGen = synchronized(lifecycleLock) {
             if (released) return
             if (activePlayer === player) {
@@ -325,6 +335,9 @@ class WidgetPlaybackObserver internal constructor(
                 activePlayer = player
                 val nextGen = ++lifecycleGeneration
                 replacedDeferred = initialRestoreDeferred
+                replacedServiceDeferred = serviceStartedDeferred
+                serviceStartedForPlayer = false
+                serviceStartedDeferred = CompletableDeferred()
                 if (awaitInitialRestore) {
                     awaitingRestoreGeneration = nextGen
                     initialRestoreDeferred = CompletableDeferred()
@@ -338,6 +351,7 @@ class WidgetPlaybackObserver internal constructor(
             }
         }
         replacedDeferred?.complete(false)
+        replacedServiceDeferred?.complete(false)
         immediateCompleteDeferred?.complete(true)
         runOnPlayerLooper(player) {
             var prevToDetach: Pair<Player, Player.Listener>? = null
@@ -449,8 +463,37 @@ class WidgetPlaybackObserver internal constructor(
         } ?: AttachedPlayerInspection.Detached
     }
 
+    fun markPlaybackServiceStarted(player: Player) {
+        val deferred = synchronized(lifecycleLock) {
+            if (released || activePlayer !== player) {
+                null
+            } else {
+                serviceStartedForPlayer = true
+                val d = serviceStartedDeferred
+                serviceStartedDeferred = null
+                d
+            }
+        }
+        deferred?.complete(true)
+    }
+
+    fun isPlaybackServiceOwned(): Boolean = synchronized(lifecycleLock) {
+        !released && activePlayer != null && serviceStartedForPlayer
+    }
+
+    suspend fun awaitPlaybackServiceOwnership(timeoutMs: Long = 3_500L): Boolean {
+        val snapshot = synchronized(lifecycleLock) {
+            OwnershipWaitState(released, activePlayer, serviceStartedForPlayer, serviceStartedDeferred)
+        }
+        if (snapshot.released || snapshot.player == null) return false
+        if (snapshot.started) return true
+        val waitDeferred = snapshot.deferred ?: return false
+        return withTimeoutOrNull(timeoutMs) { waitDeferred.await() } ?: false
+    }
+
     fun detachPlayer(player: Player) {
         var settledDeferred: CompletableDeferred<Boolean>? = null
+        var serviceDeferred: CompletableDeferred<Boolean>? = null
         val toDetach = synchronized(lifecycleLock) {
             if (activePlayer !== player && registeredPlayer !== player) return
             if (activePlayer === player) {
@@ -460,6 +503,9 @@ class WidgetPlaybackObserver internal constructor(
                 settledDeferred = initialRestoreDeferred
                 initialRestoreDeferred = null
                 _initialRestoreSettled.value = true
+                serviceStartedForPlayer = false
+                serviceDeferred = serviceStartedDeferred
+                serviceStartedDeferred = null
             }
             if (registeredPlayer === player && registeredListener != null) {
                 val pair = player to registeredListener!!
@@ -471,6 +517,7 @@ class WidgetPlaybackObserver internal constructor(
             }
         }
         settledDeferred?.complete(false)
+        serviceDeferred?.complete(false)
         _hasLocalPlayback.value = false
         _localState.update { it.copy(local = null) }
         toDetach?.let { (p, listener) ->
@@ -480,6 +527,7 @@ class WidgetPlaybackObserver internal constructor(
 
     fun release() {
         var settledDeferred: CompletableDeferred<Boolean>? = null
+        var serviceDeferred: CompletableDeferred<Boolean>? = null
         val toDetach = synchronized(lifecycleLock) {
             released = true
             activePlayer = null
@@ -488,6 +536,9 @@ class WidgetPlaybackObserver internal constructor(
             settledDeferred = initialRestoreDeferred
             initialRestoreDeferred = null
             _initialRestoreSettled.value = true
+            serviceStartedForPlayer = false
+            serviceDeferred = serviceStartedDeferred
+            serviceStartedDeferred = null
             if (registeredPlayer != null && registeredListener != null) {
                 val pair = registeredPlayer!! to registeredListener!!
                 registeredPlayer = null
@@ -498,6 +549,7 @@ class WidgetPlaybackObserver internal constructor(
             }
         }
         settledDeferred?.complete(false)
+        serviceDeferred?.complete(false)
         toDetach?.let { (p, listener) ->
             runOnPlayerLooper(p) { p.removeListener(listener) }
         }
