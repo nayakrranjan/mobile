@@ -2227,6 +2227,200 @@ def main() -> int:
                 f"cold_collapsed={cold_collapsed}, warm_on_new_intent_expanded={ui_warm_opened is not None}, "
                 f"warm_collapsed={warm_collapsed}, repeated_reopen_expanded={ui_reopened is not None}",
             )
+
+            # 7. Bounded 3x repeatability verification of cold-start background Play & Pause lifecycle
+            repeat_attempts = 3
+            repeat_summaries: list[str] = []
+            repeat_all_pass = True
+            for attempt in range(1, repeat_attempts + 1):
+                att_diag: list[str] = []
+                att_killed_ok, att_killed = stop_app_process_cleanly(att_diag)
+                pre_svc = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                no_prior_svc = "PlaybackService" not in pre_svc
+
+                att_resume_json = out_dir / f"tmp_resume_repeat_{attempt}.json"
+                att_resume_json.write_text(
+                    json.dumps(
+                        {
+                            "tracks": [json.dumps(track1), json.dumps(track2)],
+                            "sources": ["Context", "Context"],
+                            "from": ["", ""],
+                            "index": 0,
+                            "position": 0,
+                            "shuffle": False,
+                            "repeat": 0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                att_res_ok = push_file_run_as(att_resume_json, "files/resume.json", att_diag)
+                att_resume_json.unlink(missing_ok=True)
+                att_snap_ok = inject_widget_snapshot(
+                    out_dir,
+                    {
+                        "trackId": "fx-play-1",
+                        "albumId": "fx-alb-1",
+                        "title": "Dawn Chorus",
+                        "artist": "Monochrome Synth",
+                        "artworkUri": dark_uri,
+                        "hasPrevious": False,
+                        "hasNext": True,
+                    },
+                    cleared_by_empty=False,
+                    diag_log=att_diag,
+                )
+
+                log_offset = len(adb(["logcat", "-d"]).stdout.splitlines())
+                att_pid = ""
+                if att_killed_ok and no_prior_svc and att_res_ok and att_snap_ok:
+                    att_pid, _ = start_widget_host_process(out_dir, att_diag)
+                go_home_ready(out_dir, f"ui-4b-repeat-{attempt}-home.xml")
+                att_ui_ready = wait_for(
+                    lambda: (
+                        lambda r: r
+                        if find_wide_control(r, "widget_btn_play_pause", "Play") is not None
+                        else None
+                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-ready.xml")),
+                    timeout_s=15.0,
+                    interval_s=0.6,
+                )
+                svc_before_tap = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                no_service_before_tap = "PlaybackService" not in svc_before_tap
+
+                att_play_btn = find_wide_control(att_ui_ready, "widget_btn_play_pause", "Play")
+                if att_play_btn is not None and no_service_before_tap:
+                    apx, apy = center(att_play_btn[1])
+                    adb(["shell", "input", "tap", str(apx), str(apy)], timeout=15)
+
+                att_ui_playing = wait_for(
+                    lambda: (
+                        lambda r: r
+                        if find_wide_control(r, "widget_btn_play_pause", "Pause") is not None
+                        else None
+                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-playing.xml")),
+                    timeout_s=15.0,
+                    interval_s=0.6,
+                )
+                att_svc_1 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                att_info1, att_ms1 = sample_playback_state()
+                time.sleep(1.2)
+                att_info2, att_ms2 = sample_playback_state()
+                att_svc_2 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+
+                att_svc_active = "PlaybackService" in att_svc_1 and "PlaybackService" in att_svc_2
+                att_fgs = "isForeground=true" in att_svc_1 and "isForeground=true" in att_svc_2
+                att_playing = is_state_playing(att_info1) and is_state_playing(att_info2)
+                att_p1 = att_info1.get("position_ms")
+                att_p2 = att_info2.get("position_ms")
+                att_pos_adv = (
+                    isinstance(att_p1, int)
+                    and isinstance(att_p2, int)
+                    and att_p2 > att_p1
+                    and att_p2 < 115000
+                )
+
+                att_pause_btn = find_wide_control(att_ui_playing, "widget_btn_play_pause", "Pause")
+                if att_pause_btn is not None:
+                    apax, apay = center(att_pause_btn[1])
+                    adb(["shell", "input", "tap", str(apax), str(apay)], timeout=15)
+                att_ui_paused = wait_for(
+                    lambda: (
+                        lambda r: r
+                        if find_wide_control(r, "widget_btn_play_pause", "Play") is not None
+                        else None
+                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-paused.xml")),
+                    timeout_s=12.0,
+                    interval_s=0.6,
+                )
+                att_pause1, att_pause_dump1 = wait_for(
+                    lambda: (lambda pair: pair if is_state_paused(pair[0]) else None)(sample_playback_state()),
+                    timeout_s=5.0,
+                    interval_s=0.3,
+                ) or sample_playback_state()
+                time.sleep(1.0)
+                att_pause2, att_pause_dump2 = sample_playback_state()
+                att_p_ms1 = att_pause1.get("position_ms")
+                att_p_ms2 = att_pause2.get("position_ms")
+                att_paused = (
+                    att_ui_paused is not None
+                    and is_state_paused(att_pause1)
+                    and is_state_paused(att_pause2)
+                    and isinstance(att_p_ms1, int)
+                    and isinstance(att_p_ms2, int)
+                    and abs(att_p_ms2 - att_p_ms1) <= 50
+                    and att_p_ms2 < 115000
+                )
+
+                att_cleanup_ok, _ = stop_app_process_cleanly(att_diag)
+                post_svc = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                att_cleanup_verified = att_cleanup_ok and ("PlaybackService" not in post_svc)
+
+                att_lc_slice = adb(["logcat", "-d", "-v", "time"]).stdout.splitlines()[log_offset:]
+                att_lc_filtered = [
+                    line
+                    for line in att_lc_slice
+                    if any(
+                        tag in line
+                        for tag in (
+                            "PlaybackService",
+                            "ExoPlayer",
+                            "MediaSession",
+                            "WidgetAction",
+                            "AudioTrack",
+                            PKG,
+                        )
+                    )
+                ]
+                (out_dir / f"phase4b-repeat-attempt-{attempt}.txt").write_text(
+                    "\n".join(att_diag)
+                    + f"\nno_service_before_tap={no_service_before_tap}\n"
+                    + f"pid={att_pid}\n"
+                    + f"svc_active={att_svc_active}, fgs={att_fgs}, playing={att_playing}, pos=({att_p1}->{att_p2}), "
+                    + f"paused={att_paused}, pause_pos=({att_p_ms1}->{att_p_ms2}), cleanup={att_cleanup_verified}\n"
+                    + "=== SVC_BEFORE ===\n"
+                    + svc_before_tap
+                    + "\n=== SVC_1 ===\n"
+                    + att_svc_1
+                    + "\n=== SVC_2 ===\n"
+                    + att_svc_2
+                    + "\n=== MEDIA_1 ===\n"
+                    + att_ms1
+                    + "\n=== MEDIA_2 ===\n"
+                    + att_ms2
+                    + "\n=== PAUSE_1 ===\n"
+                    + att_pause_dump1
+                    + "\n=== PAUSE_2 ===\n"
+                    + att_pause_dump2
+                    + "\n=== LOGCAT_SLICE ===\n"
+                    + "\n".join(att_lc_filtered)
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                att_pass = (
+                    no_prior_svc
+                    and no_service_before_tap
+                    and bool(att_pid)
+                    and att_ui_playing is not None
+                    and att_svc_active
+                    and att_fgs
+                    and att_playing
+                    and att_pos_adv
+                    and att_paused
+                    and att_cleanup_verified
+                )
+                if not att_pass:
+                    repeat_all_pass = False
+                repeat_summaries.append(
+                    f"#{attempt}:{'PASS' if att_pass else 'FAIL'}"
+                    f"(svc={att_svc_active},fgs={att_fgs},pos={att_p1}->{att_p2},pause={att_paused},clean={att_cleanup_verified})"
+                )
+
+            record(
+                "Phase 4B repeatable cold-start Play stability (3x)",
+                "PASS" if repeat_all_pass else "FAIL",
+                "; ".join(repeat_summaries),
+            )
             go_home_ready(out_dir, "ui-4b-cleanup-home.xml")
             lc_raw = adb(["shell", "logcat", "-d", "-v", "time", "-t", "500"], timeout=15).stdout
             lc_lines = [
@@ -2258,6 +2452,7 @@ def main() -> int:
                 "Phase 4B widget Previous restart (>3s) & skip (<=3s)",
                 "Phase 4B widget Pause stops playback",
                 "Phase 4B cold & warm Now Playing navigation",
+                "Phase 4B repeatable cold-start Play stability (3x)",
             ):
                 record(name, "NOT TESTED", "Blocked because Phase 4B offline audio fixture setup failed")
         (out_dir / "phase4b-diagnostics.txt").write_text("\n".join(phase4b_diag) + "\n", encoding="utf-8")
