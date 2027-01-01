@@ -202,8 +202,9 @@ class WidgetActionDispatcherTest {
         assertEquals(0, serviceStarts.get())
 
         // Timeout during awaiting restore must still release the bound controller cleanly via NonCancellable.
+        // Cold-start PlaybackService attaches an empty ExoPlayer before RestoreQueue finishes populating it.
         val timeoutPlayer = ActionTestPlayer()
-        timeoutPlayer.configure(listOf(mediaItem(sampleTrack("t1"))), index = 0)
+        timeoutPlayer.configure(emptyList(), index = 0)
         val timeoutClient = FakeSessionClient(timeoutPlayer)
         observer.attachPlayer(timeoutPlayer, awaitInitialRestore = true)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -220,7 +221,7 @@ class WidgetActionDispatcherTest {
             widgetObserver = observer,
             hasInstalledWidgets = { true },
             sessionClientFactory = { timeoutClient },
-            resumeInspector = { ResumeInspection.Unavailable },
+            resumeInspector = { ResumeInspection.Active(sampleTrack("t1"), 0L, hasPrevious = false, hasNext = false) },
             ioDispatcher = Dispatchers.Main.immediate,
             mainDispatcher = Dispatchers.Main.immediate,
             commandTimeoutMs = 25L,
@@ -232,6 +233,7 @@ class WidgetActionDispatcherTest {
         }
         callbackFinished.await()
         assertEquals("Timed-out dispatch must still release session client", 1, timeoutClient.releaseCount)
+        assertEquals("Timed-out restore must not prepare player", 0, timeoutPlayer.prepareCount)
         assertFalse("Timed-out restore must not start playback", timeoutPlayer.playWhenReadyState)
 
         // Dispatch on an already-cancelled scope must still invoke receiver completion callback.

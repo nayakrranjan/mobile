@@ -215,6 +215,12 @@ class ResumeListenerTest {
         private var index = 0
         private var posMs = 0L
 
+        init {
+            // Initialize SimpleBasePlayer's lazy baseline state as empty so the first setItems
+            // call emits a genuine timeline transition to attached listeners.
+            playbackState
+        }
+
         fun setItems(nextItems: List<MediaItem>, index: Int, positionMs: Long) {
             items = nextItems
             this.index = if (nextItems.isEmpty()) 0 else index.coerceIn(0, nextItems.lastIndex)
