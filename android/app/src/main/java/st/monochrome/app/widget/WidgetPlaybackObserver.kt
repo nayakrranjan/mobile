@@ -417,10 +417,10 @@ class WidgetPlaybackObserver internal constructor(
                     }
                 }
             }
-            completedDeferred?.complete(true)
             if (shouldApply) {
                 applyPlayerSnapshot(player)
             }
+            completedDeferred?.complete(true)
         }
     }
 

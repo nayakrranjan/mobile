@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -37,6 +39,11 @@ import st.monochrome.core.ConnectPlayback
 
 internal interface WidgetPlaybackSessionClient {
     val player: Player
+    suspend fun awaitControllerQueueSynced(
+        action: WidgetAction,
+        hasLocalPlayback: () -> Boolean,
+        timeoutMs: Long,
+    ): Boolean = true
     suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean = false)
     fun release()
 }
@@ -76,6 +83,7 @@ class WidgetActionDispatcher internal constructor(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val commandTimeoutMs: Long = DEFAULT_COMMAND_TIMEOUT_MS,
     private val itemTrackResolver: (MediaItem) -> Track? = { it.track },
+    private val eventLogger: (String) -> Unit = { msg -> Log.i(TAG, msg) },
 ) {
     constructor(
         context: Context,
@@ -113,6 +121,7 @@ class WidgetActionDispatcher internal constructor(
             }
         }
         if (!scope.isActive) {
+            eventLogger("action=${request.action} exit=cancelled_scope_before_launch")
             finishOnce()
             return
         }
@@ -122,7 +131,10 @@ class WidgetActionDispatcher internal constructor(
                     commandMutex.withLock {
                         executeLocked(request)
                     }
-                }
+                } ?: eventLogger("action=${request.action} exit=command_timeout(${commandTimeoutMs}ms)")
+            } catch (ce: CancellationException) {
+                eventLogger("action=${request.action} exit=coroutine_cancelled")
+                throw ce
             } finally {
                 finishOnce()
             }
@@ -138,7 +150,10 @@ class WidgetActionDispatcher internal constructor(
         } ?: false
 
     private suspend fun executeLocked(request: ParsedWidgetAction): Boolean {
-        if (!hasInstalledWidgets()) return false
+        if (!hasInstalledWidgets()) {
+            eventLogger("action=${request.action} exit=no_installed_widgets")
+            return false
+        }
         return when (request.action) {
             WidgetAction.TOGGLE_LIKE -> handleToggleLike(request.expectedTrackId)
             WidgetAction.TOGGLE_PLAY_PAUSE,
@@ -197,33 +212,51 @@ class WidgetActionDispatcher internal constructor(
     ): Boolean {
         val remote = activeRemotePlayback()
         if (remote != null) {
-            return handleRemoteTransport(action, expectedTrackId, remote)
+            val handled = handleRemoteTransport(action, expectedTrackId, remote)
+            eventLogger("action=$action exit=${if (handled) "remote_handled" else "remote_rejected"}")
+            return handled
         }
 
         if (action != WidgetAction.TOGGLE_PLAY_PAUSE && isPartyBlocked()) {
+            eventLogger("action=$action exit=party_blocked")
             return false
         }
 
         if (!widgetObserver.hasAttachedPlayer()) {
-            val saved = safeInspectResume() as? ResumeInspection.Active ?: return false
-            if (saved.track.id != expectedTrackId) return false
-            if (!isResumeActionAvailable(action, saved)) return false
+            val saved = safeInspectResume() as? ResumeInspection.Active ?: run {
+                eventLogger("action=$action exit=resume_unavailable")
+                return false
+            }
+            if (saved.track.id != expectedTrackId) {
+                eventLogger("action=$action exit=resume_track_mismatch")
+                return false
+            }
+            if (!isResumeActionAvailable(action, saved)) {
+                eventLogger("action=$action exit=resume_action_unavailable")
+                return false
+            }
             if (isPartyFollowing()) {
                 // Guests cannot initiate cold-start local playback or alter host queue.
                 isPartyWaiting()
+                eventLogger("action=$action exit=party_guest_cold_start_rejected")
                 return false
             }
         } else {
             val live = widgetObserver.inspectAttachedPlayer()
             if (live === WidgetPlaybackObserver.AttachedPlayerInspection.EmptyQueue && widgetObserver.initialRestoreSettled.value) {
+                eventLogger("action=$action exit=attached_empty_settled")
                 return false
             }
             if (live is WidgetPlaybackObserver.AttachedPlayerInspection.ActiveTrack && live.mediaId != expectedTrackId) {
+                eventLogger("action=$action exit=attached_track_mismatch")
                 return false
             }
             if (action == WidgetAction.TOGGLE_PLAY_PAUSE && isPartyFollowing()) {
                 val livePlaying = (live as? WidgetPlaybackObserver.AttachedPlayerInspection.ActiveTrack)?.playWhenReady == true
-                if (!livePlaying && isPartyWaiting()) return false
+                if (!livePlaying && isPartyWaiting()) {
+                    eventLogger("action=$action exit=party_waiting_rejected")
+                    return false
+                }
             }
         }
 
@@ -233,13 +266,33 @@ class WidgetActionDispatcher internal constructor(
             throw ce
         } catch (_: Throwable) {
             null
-        } ?: return false
+        } ?: run {
+            eventLogger("action=$action exit=session_connect_failed")
+            return false
+        }
+        var releaseReason = "incomplete"
         try {
             if (!widgetObserver.awaitInitialRestoreSettled(commandTimeoutMs)) {
+                releaseReason = "restore_wait_timeout"
+                eventLogger("action=$action exit=$releaseReason")
+                return false
+            }
+            val syncTimeoutMs = minOf(commandTimeoutMs, DEFAULT_CONTROLLER_SYNC_WAIT_MS)
+            val synced = client.awaitControllerQueueSynced(
+                action = action,
+                hasLocalPlayback = { widgetObserver.hasLocalPlayback.value },
+                timeoutMs = syncTimeoutMs,
+            )
+            if (!synced) {
+                val itemsNow = withContext(mainDispatcher) { client.player.mediaItemCount }
+                releaseReason = "controller_sync_timeout_or_empty(items=$itemsNow,local=${widgetObserver.hasLocalPlayback.value})"
+                eventLogger("action=$action exit=$releaseReason")
                 return false
             }
             val (outcome, waitForPlaybackStart) = withContext(mainDispatcher) {
-                if (!hasInstalledWidgets()) return@withContext LocalDispatchOutcome.REJECTED to false
+                if (!hasInstalledWidgets()) {
+                    return@withContext LocalDispatchOutcome.REJECTED to false
+                }
                 val switchedRemote = activeRemotePlayback()
                 if (switchedRemote != null) {
                     val remoteOk = handleRemoteTransport(action, expectedTrackId, switchedRemote)
@@ -254,11 +307,26 @@ class WidgetActionDispatcher internal constructor(
                 }
             }
             if (outcome == LocalDispatchOutcome.EXECUTED_LOCAL) {
+                eventLogger("action=$action executed_local waitStart=$waitForPlaybackStart")
                 client.awaitDispatchBarrier(waitForPlaybackStart)
+                val endState = withContext(mainDispatcher) {
+                    "isPlaying=${client.player.isPlaying},state=${client.player.playbackState}," +
+                        "pwr=${client.player.playWhenReady},err=${client.player.playerError != null}," +
+                        "owned=${widgetObserver.isPlaybackServiceOwned()}"
+                }
+                releaseReason = "executed_local($endState)"
+            } else {
+                releaseReason = outcome.name.lowercase()
             }
+            eventLogger("action=$action exit=$releaseReason")
             return outcome != LocalDispatchOutcome.REJECTED
+        } catch (ce: CancellationException) {
+            releaseReason = "cancelled"
+            eventLogger("action=$action exit=cancelled_during_transport")
+            throw ce
         } finally {
             withContext(NonCancellable + mainDispatcher) {
+                eventLogger("action=$action controller_release reason=$releaseReason")
                 runCatching { client.release() }
             }
         }
@@ -339,6 +407,18 @@ class WidgetActionDispatcher internal constructor(
     ) : WidgetPlaybackSessionClient {
         override val player: Player get() = controller
 
+        override suspend fun awaitControllerQueueSynced(
+            action: WidgetAction,
+            hasLocalPlayback: () -> Boolean,
+            timeoutMs: Long,
+        ): Boolean = Companion.awaitControllerQueueSynced(
+            player = controller,
+            action = action,
+            mainDispatcher = mainDispatcher,
+            hasLocalPlayback = hasLocalPlayback,
+            timeoutMs = timeoutMs,
+        )
+
         override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
             if (waitForPlaybackStart) {
                 awaitPlaybackStartAndOwnership(
@@ -367,8 +447,62 @@ class WidgetActionDispatcher internal constructor(
     }
 
     internal companion object {
+        private const val TAG = "WidgetActionDispatcher"
         const val DEFAULT_COMMAND_TIMEOUT_MS = 5_000L
+        const val DEFAULT_CONTROLLER_SYNC_WAIT_MS = 2_000L
         const val DEFAULT_PLAYBACK_START_WAIT_MS = 3_500L
+
+        internal suspend fun awaitControllerQueueSynced(
+            player: Player,
+            action: WidgetAction,
+            mainDispatcher: CoroutineDispatcher,
+            hasLocalPlayback: () -> Boolean,
+            timeoutMs: Long = DEFAULT_CONTROLLER_SYNC_WAIT_MS,
+        ): Boolean {
+            val readyNow = withContext(mainDispatcher) { isControllerQueueSynced(player, action) }
+            if (readyNow) return true
+            if (!hasLocalPlayback()) return false
+            val synced = withTimeoutOrNull(timeoutMs) {
+                withContext(mainDispatcher) {
+                    if (isControllerQueueSynced(player, action)) return@withContext true
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        val appHandler = Handler(player.applicationLooper)
+                        val listener = object : Player.Listener {
+                            override fun onEvents(p: Player, events: Player.Events) {
+                                if (isControllerQueueSynced(p, action) && continuation.isActive) {
+                                    player.removeListener(this)
+                                    continuation.resume(true)
+                                }
+                            }
+                        }
+                        player.addListener(listener)
+                        continuation.invokeOnCancellation {
+                            if (Looper.myLooper() == player.applicationLooper) {
+                                player.removeListener(listener)
+                            } else {
+                                appHandler.post { player.removeListener(listener) }
+                            }
+                        }
+                        if (isControllerQueueSynced(player, action) && continuation.isActive) {
+                            player.removeListener(listener)
+                            continuation.resume(true)
+                        }
+                    }
+                }
+            }
+            return synced == true
+        }
+
+        private fun isControllerQueueSynced(player: Player, action: WidgetAction): Boolean {
+            if (player.mediaItemCount == 0 || player.currentMediaItem == null) return false
+            return when (action) {
+                WidgetAction.TOGGLE_PLAY_PAUSE -> player.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)
+                WidgetAction.PREVIOUS,
+                WidgetAction.NEXT,
+                -> player.isCommandAvailable(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+                WidgetAction.TOGGLE_LIKE -> true
+            }
+        }
 
         internal suspend fun awaitPlaybackStartAndOwnership(
             player: Player,
@@ -376,7 +510,7 @@ class WidgetActionDispatcher internal constructor(
             awaitServiceOwnership: suspend (Long) -> Boolean,
             timeoutMs: Long = DEFAULT_PLAYBACK_START_WAIT_MS,
         ): Boolean {
-            val startedMs = android.os.SystemClock.uptimeMillis()
+            val startedMs = SystemClock.uptimeMillis()
             withTimeoutOrNull(timeoutMs) {
                 withContext(mainDispatcher) {
                     if (isPlaybackStartSettled(player)) return@withContext
@@ -409,7 +543,7 @@ class WidgetActionDispatcher internal constructor(
                 player.isPlaying && player.playerError == null
             }
             if (!shouldAwaitOwnership) return false
-            val elapsedMs = (android.os.SystemClock.uptimeMillis() - startedMs).coerceAtLeast(0L)
+            val elapsedMs = (SystemClock.uptimeMillis() - startedMs).coerceAtLeast(0L)
             val remainingMs = (timeoutMs - elapsedMs).coerceAtLeast(1L)
             return awaitServiceOwnership(remainingMs)
         }

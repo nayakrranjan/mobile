@@ -2,6 +2,7 @@ package st.monochrome.app.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -81,6 +82,7 @@ class PlaybackService : MediaLibraryService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         mixSink.attach(player.playbackLooper)
+        Log.i(TAG, "PlaybackService onCreate attachPlayer")
         container.widgetObserver.attachPlayer(player, awaitInitialRestore = true)
         restoreInitialQueue(container)
 
@@ -275,6 +277,11 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val result = super.onStartCommand(intent, flags, startId)
+        Log.i(
+            TAG,
+            "PlaybackService onStartCommand startId=$startId action=${intent?.action ?: "none"} " +
+                "state=${player.playbackState} playWhenReady=${player.playWhenReady} items=${player.mediaItemCount}",
+        )
         (application as? MonoApp)?.containerOrNull?.widgetObserver?.markPlaybackServiceStarted(player)
         return result
     }
@@ -286,6 +293,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        Log.i(
+            TAG,
+            "PlaybackService onDestroy state=${player.playbackState} playWhenReady=${player.playWhenReady} " +
+                "items=${player.mediaItemCount}",
+        )
         destroyed = true
         (application as MonoApp).container.widgetObserver.detachPlayer(player)
         sync?.detach()
@@ -313,5 +325,9 @@ class PlaybackService : MediaLibraryService() {
             c = c.cause
         }
         return false
+    }
+
+    private companion object {
+        const val TAG = "PlaybackService"
     }
 }
