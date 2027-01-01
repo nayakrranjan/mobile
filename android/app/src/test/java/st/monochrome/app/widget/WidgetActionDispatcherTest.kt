@@ -627,6 +627,160 @@ class WidgetActionDispatcherTest {
         assertEquals("Controller must be released once after service ownership", 1, ownershipReleaseCount)
     }
 
+    @Test
+    fun awaitControllerQueueSyncedWaitsForDelayedMediaControllerTimelineSync() = runOnRobolectricMain {
+        val servicePlayer = ActionTestPlayer()
+        val controllerProxy = ActionTestPlayer()
+        val track = sampleTrack("sync-1")
+
+        // Service has restored the track in-process (hasLocalPlayback=true), while MediaController proxy
+        // still sees mediaItemCount == 0 before Binder PlayerInfo arrives.
+        servicePlayer.configure(listOf(mediaItem(track)), index = 0)
+        observer.attachPlayer(servicePlayer)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(observer.hasLocalPlayback.value)
+        assertEquals(0, controllerProxy.mediaItemCount)
+
+        val syncDeferred = CompletableDeferred<Boolean>()
+        val syncJob = scope.launch {
+            syncDeferred.complete(
+                WidgetActionDispatcher.awaitControllerQueueSynced(
+                    player = controllerProxy,
+                    action = WidgetAction.TOGGLE_PLAY_PAUSE,
+                    mainDispatcher = Dispatchers.Main.immediate,
+                    hasLocalPlayback = { observer.hasLocalPlayback.value },
+                    timeoutMs = 2_000L,
+                ),
+            )
+        }
+        assertFalse(
+            "Controller sync barrier must wait while PlaybackService has local playback and proxy is empty",
+            syncDeferred.isCompleted,
+        )
+
+        // Deliver the restored MediaItem over Binder to MediaController proxy.
+        controllerProxy.configure(listOf(mediaItem(track)), index = 0)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Controller sync barrier must succeed once MediaController receives item", syncDeferred.await())
+        syncJob.join()
+
+        // If service genuinely has empty queue (hasLocalPlayback=false), empty proxy fails fast without waiting.
+        val emptyProxy = ActionTestPlayer()
+        servicePlayer.configure(emptyList(), index = 0)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(observer.hasLocalPlayback.value)
+        assertFalse(
+            "Empty service queue must not wait for controller sync",
+            WidgetActionDispatcher.awaitControllerQueueSynced(
+                player = emptyProxy,
+                action = WidgetAction.TOGGLE_PLAY_PAUSE,
+                mainDispatcher = Dispatchers.Main.immediate,
+                hasLocalPlayback = { observer.hasLocalPlayback.value },
+                timeoutMs = 2_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun coldStartPlayWaitsForDelayedControllerTimelineSyncBeforeExecutingPlayAndHoldingOwnership() = runOnRobolectricMain {
+        val servicePlayer = ActionTestPlayer()
+        val controllerProxy = ActionTestPlayer()
+        val savedTrack = sampleTrack("sync-cold-1")
+        val events = mutableListOf<String>()
+        var releaseCount = 0
+        val waitingForControllerSync = CompletableDeferred<Unit>()
+
+        val syncClient = object : WidgetPlaybackSessionClient {
+            override val player: Player get() = controllerProxy
+
+            override suspend fun awaitControllerQueueSynced(
+                action: WidgetAction,
+                hasLocalPlayback: () -> Boolean,
+                timeoutMs: Long,
+            ): Boolean {
+                waitingForControllerSync.complete(Unit)
+                return WidgetActionDispatcher.awaitControllerQueueSynced(
+                    player = controllerProxy,
+                    action = action,
+                    mainDispatcher = Dispatchers.Main.immediate,
+                    hasLocalPlayback = hasLocalPlayback,
+                    timeoutMs = timeoutMs,
+                )
+            }
+
+            override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
+                assertTrue("Cold-start Play must enter playback-start & ownership barrier", waitForPlaybackStart)
+                // Keep servicePlayer in sync with controllerProxy command execution.
+                servicePlayer.setPlaybackState(Player.STATE_READY, playing = true)
+                WidgetActionDispatcher.awaitPlaybackStartAndOwnership(
+                    player = controllerProxy,
+                    mainDispatcher = Dispatchers.Main.immediate,
+                    awaitServiceOwnership = { ms -> observer.awaitPlaybackServiceOwnership(ms) },
+                    timeoutMs = 2_000L,
+                )
+            }
+
+            override fun release() {
+                releaseCount++
+            }
+        }
+
+        val dispatcher = WidgetActionDispatcher(
+            scope = scope,
+            remotePlayback = { null },
+            sendRemoteCommand = {},
+            isPartyFollowing = { false },
+            isPartyBlocked = { false },
+            isPartyWaiting = { false },
+            authoritativeLibrary = { AuthoritativeLibrary(emptyLibrary(), ready = true) },
+            toggleLike = {},
+            widgetObserver = observer,
+            sessionClientFactory = {
+                // PlaybackService finishes restore on servicePlayer BEFORE controllerProxy receives Binder timeline.
+                observer.attachPlayer(servicePlayer, awaitInitialRestore = true)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                servicePlayer.configure(listOf(mediaItem(savedTrack)), index = 0)
+                observer.completeInitialRestore(servicePlayer, WidgetPlaybackObserver.InitialRestoreOutcome.RESTORED)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                syncClient
+            },
+            resumeInspector = {
+                ResumeInspection.Active(savedTrack, positionMs = 0L, hasPrevious = false, hasNext = false)
+            },
+            ioDispatcher = Dispatchers.Main.immediate,
+            mainDispatcher = Dispatchers.Main.immediate,
+            commandTimeoutMs = 2_000L,
+            itemTrackResolver = { item -> trackRegistry[item.mediaId] },
+            eventLogger = { events.add(it) },
+        )
+
+        val completed = CompletableDeferred<Unit>()
+        dispatcher.dispatch(action(WidgetAction.TOGGLE_PLAY_PAUSE, "sync-cold-1")) {
+            completed.complete(Unit)
+        }
+
+        // At this point completeInitialRestore already ran, yet controllerProxy still has 0 items!
+        waitingForControllerSync.await()
+        assertEquals(0, controllerProxy.mediaItemCount)
+        assertEquals(
+            "Controller must NOT be released with controller_sync_timeout when Binder timeline lags behind restore",
+            0,
+            releaseCount,
+        )
+        assertFalse(completed.isCompleted)
+
+        // Binder PlayerInfo arrives on controllerProxy; Play proceeds and holds controller until FGS ownership.
+        controllerProxy.configure(listOf(mediaItem(savedTrack)), index = 0)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Play command must prepare and set playWhenReady on synced controller", controllerProxy.playWhenReadyState)
+        assertEquals("Ownership barrier must hold controller until service onStartCommand", 0, releaseCount)
+
+        observer.markPlaybackServiceStarted(servicePlayer)
+        completed.await()
+        assertEquals(1, releaseCount)
+        assertTrue(events.any { it.contains("executed_local") && it.contains("owned=true") })
+    }
+
     private fun action(act: WidgetAction, trackId: String) =
         ParsedWidgetAction(act, trackId, WidgetSize.SIZE_4X2)
 
