@@ -689,6 +689,7 @@ class WidgetActionDispatcherTest {
         val events = mutableListOf<String>()
         var releaseCount = 0
         val waitingForControllerSync = CompletableDeferred<Unit>()
+        val enteredDispatchBarrier = CompletableDeferred<Unit>()
 
         val syncClient = object : WidgetPlaybackSessionClient {
             override val player: Player get() = controllerProxy
@@ -712,6 +713,7 @@ class WidgetActionDispatcherTest {
                 assertTrue("Cold-start Play must enter playback-start & ownership barrier", waitForPlaybackStart)
                 // Keep servicePlayer in sync with controllerProxy command execution.
                 servicePlayer.setPlaybackState(Player.STATE_READY, playing = true)
+                enteredDispatchBarrier.complete(Unit)
                 WidgetActionDispatcher.awaitPlaybackStartAndOwnership(
                     player = controllerProxy,
                     mainDispatcher = Dispatchers.Main.immediate,
@@ -769,11 +771,14 @@ class WidgetActionDispatcherTest {
         )
         assertFalse(completed.isCompleted)
 
-        // Binder PlayerInfo arrives on controllerProxy; Play proceeds and holds controller until FGS ownership.
+        // Binder PlayerInfo arrives on controllerProxy; wait deterministically for Play execution
+        // to enter the ownership barrier before asserting state and releasing ownership.
         controllerProxy.configure(listOf(mediaItem(savedTrack)), index = 0)
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        enteredDispatchBarrier.await()
         assertTrue("Play command must prepare and set playWhenReady on synced controller", controllerProxy.playWhenReadyState)
+        assertTrue("Synced controller must be playing before ownership wait returns", controllerProxy.isPlaying)
         assertEquals("Ownership barrier must hold controller until service onStartCommand", 0, releaseCount)
+        assertFalse("Broadcast callback must remain open before service ownership", completed.isCompleted)
 
         observer.markPlaybackServiceStarted(servicePlayer)
         completed.await()
