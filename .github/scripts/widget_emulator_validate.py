@@ -2229,14 +2229,44 @@ def main() -> int:
             )
 
             # 7. Bounded 3x repeatability verification of cold-start background Play & Pause lifecycle
+            def force_stop_and_verify_clean(diag: list[str]) -> tuple[bool, str, str]:
+                fs_res = adb(["shell", f"am force-stop {shlex.quote(PKG)}"], timeout=20)
+                diag.append(f"am force-stop rc={fs_res.returncode} stderr={fs_res.stderr.strip()!r}")
+                clean_state = wait_for(
+                    lambda: (
+                        True
+                        if (
+                            get_pid() == ""
+                            and "PlaybackService" not in adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                            and "PlaybackService" not in adb(["shell", "dumpsys", "activity", "services"], timeout=15).stdout
+                            and not parse_monochrome_media_session(
+                                adb(["shell", "dumpsys", "media_session"], timeout=15).stdout
+                            )["found"]
+                        )
+                        else None
+                    ),
+                    timeout_s=10.0,
+                    interval_s=0.3,
+                )
+                svc_pkg = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                svc_all = adb(["shell", "dumpsys", "activity", "services"], timeout=15).stdout
+                ms_dump = adb(["shell", "dumpsys", "media_session"], timeout=15).stdout
+                ok = (
+                    fs_res.returncode == 0
+                    and bool(clean_state)
+                    and get_pid() == ""
+                    and "PlaybackService" not in svc_pkg
+                    and "PlaybackService" not in svc_all
+                    and not parse_monochrome_media_session(ms_dump)["found"]
+                )
+                return ok, svc_pkg, ms_dump
+
             repeat_attempts = 3
             repeat_summaries: list[str] = []
             repeat_all_pass = True
             for attempt in range(1, repeat_attempts + 1):
                 att_diag: list[str] = []
-                att_killed_ok, att_killed = stop_app_process_cleanly(att_diag)
-                pre_svc = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-                no_prior_svc = "PlaybackService" not in pre_svc
+                pre_clean_ok, pre_svc_pkg, pre_ms_dump = force_stop_and_verify_clean(att_diag)
 
                 att_resume_json = out_dir / f"tmp_resume_repeat_{attempt}.json"
                 att_resume_json.write_text(
@@ -2272,88 +2302,162 @@ def main() -> int:
 
                 log_offset = len(adb(["logcat", "-d"]).stdout.splitlines())
                 att_pid = ""
-                if att_killed_ok and no_prior_svc and att_res_ok and att_snap_ok:
-                    att_pid, _ = start_widget_host_process(out_dir, att_diag)
+                host_reloaded = False
+                if pre_clean_ok and att_res_ok and att_snap_ok:
+                    wake_cmd = (
+                        f"am broadcast -a androidx.profileinstaller.action.SKIP_FILE "
+                        f"-n {shlex.quote(PROFILE_RECEIVER)} -f 0x00000020"
+                    )
+                    bc = adb_shell_cmd(wake_cmd, timeout=20)
+                    att_pid = wait_for(lambda: get_pid() or None, timeout_s=8.0, interval_s=0.3) or ""
+                    att_diag.append(
+                        f"wake_stopped_pkg rc={bc.returncode} stdout={bc.stdout.strip()!r} "
+                        f"stderr={bc.stderr.strip()!r} pid={att_pid!r}"
+                    )
+                    if att_pid:
+                        host_reloaded = bool(
+                            wait_for(
+                                lambda: (
+                                    True
+                                    if any(
+                                        "WidgetHost" in ln
+                                        and "updated size=SIZE_4X2" in ln
+                                        and "active=true" in ln
+                                        for ln in adb(["logcat", "-d"]).stdout.splitlines()[log_offset:]
+                                    )
+                                    else None
+                                ),
+                                timeout_s=10.0,
+                                interval_s=0.3,
+                            )
+                        )
+                        att_diag.append(f"widget_host_fresh_remoteviews={host_reloaded}")
+
                 go_home_ready(out_dir, f"ui-4b-repeat-{attempt}-home.xml")
-                att_ui_ready = wait_for(
-                    lambda: (
-                        lambda r: r
-                        if find_wide_control(r, "widget_btn_play_pause", "Play") is not None
-                        else None
-                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-ready.xml")),
-                    timeout_s=15.0,
-                    interval_s=0.6,
-                )
+                att_ui_ready = None
+                if pre_clean_ok and att_res_ok and att_snap_ok and att_pid and host_reloaded:
+                    att_ui_ready = wait_for(
+                        lambda: (
+                            lambda r: r
+                            if check_both_widgets_show_fixture(r, "Dawn Chorus", "Monochrome Synth")[0]
+                            and find_wide_control(r, "widget_btn_play_pause", "Play") is not None
+                            else None
+                        )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-ready.xml")),
+                        timeout_s=12.0,
+                        interval_s=0.5,
+                    )
+
                 svc_before_tap = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-                no_service_before_tap = "PlaybackService" not in svc_before_tap
-
-                att_play_btn = find_wide_control(att_ui_ready, "widget_btn_play_pause", "Play")
-                if att_play_btn is not None and no_service_before_tap:
-                    apx, apy = center(att_play_btn[1])
-                    adb(["shell", "input", "tap", str(apx), str(apy)], timeout=15)
-
-                att_ui_playing = wait_for(
-                    lambda: (
-                        lambda r: r
-                        if find_wide_control(r, "widget_btn_play_pause", "Pause") is not None
-                        else None
-                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-playing.xml")),
-                    timeout_s=15.0,
-                    interval_s=0.6,
+                svc_all_before_tap = adb(["shell", "dumpsys", "activity", "services"], timeout=15).stdout
+                ms_before_info, ms_before_dump = sample_playback_state()
+                no_service_before_tap = (
+                    "PlaybackService" not in svc_before_tap
+                    and "PlaybackService" not in svc_all_before_tap
+                    and not bool(ms_before_info.get("found"))
                 )
-                att_svc_1 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-                att_info1, att_ms1 = sample_playback_state()
-                time.sleep(1.2)
-                att_info2, att_ms2 = sample_playback_state()
-                att_svc_2 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-
-                att_svc_active = "PlaybackService" in att_svc_1 and "PlaybackService" in att_svc_2
-                att_fgs = "isForeground=true" in att_svc_1 and "isForeground=true" in att_svc_2
-                att_playing = is_state_playing(att_info1) and is_state_playing(att_info2)
-                att_p1 = att_info1.get("position_ms")
-                att_p2 = att_info2.get("position_ms")
-                att_pos_adv = (
-                    isinstance(att_p1, int)
-                    and isinstance(att_p2, int)
-                    and att_p2 > att_p1
-                    and att_p2 < 115000
+                preconditions_ok = bool(
+                    pre_clean_ok
+                    and att_res_ok
+                    and att_snap_ok
+                    and att_pid
+                    and host_reloaded
+                    and att_ui_ready is not None
+                    and no_service_before_tap
                 )
 
-                att_pause_btn = find_wide_control(att_ui_playing, "widget_btn_play_pause", "Pause")
-                if att_pause_btn is not None:
-                    apax, apay = center(att_pause_btn[1])
-                    adb(["shell", "input", "tap", str(apax), str(apay)], timeout=15)
-                att_ui_paused = wait_for(
-                    lambda: (
-                        lambda r: r
-                        if find_wide_control(r, "widget_btn_play_pause", "Play") is not None
-                        else None
-                    )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-paused.xml")),
-                    timeout_s=12.0,
-                    interval_s=0.6,
-                )
-                att_pause1, att_pause_dump1 = wait_for(
-                    lambda: (lambda pair: pair if is_state_paused(pair[0]) else None)(sample_playback_state()),
-                    timeout_s=5.0,
-                    interval_s=0.3,
-                ) or sample_playback_state()
-                time.sleep(1.0)
-                att_pause2, att_pause_dump2 = sample_playback_state()
-                att_p_ms1 = att_pause1.get("position_ms")
-                att_p_ms2 = att_pause2.get("position_ms")
-                att_paused = (
-                    att_ui_paused is not None
-                    and is_state_paused(att_pause1)
-                    and is_state_paused(att_pause2)
-                    and isinstance(att_p_ms1, int)
-                    and isinstance(att_p_ms2, int)
-                    and abs(att_p_ms2 - att_p_ms1) <= 50
-                    and att_p_ms2 < 115000
-                )
+                att_ui_playing = None
+                att_svc_1 = ""
+                att_svc_2 = ""
+                att_info1: dict[str, object] = {}
+                att_info2: dict[str, object] = {}
+                att_ms1 = ""
+                att_ms2 = ""
+                att_p1 = None
+                att_p2 = None
+                att_svc_active = False
+                att_fgs = False
+                att_playing = False
+                att_pos_adv = False
+                att_ui_paused = None
+                att_pause1: dict[str, object] = {}
+                att_pause2: dict[str, object] = {}
+                att_pause_dump1 = ""
+                att_pause_dump2 = ""
+                att_p_ms1 = None
+                att_p_ms2 = None
+                att_paused = False
+                controller_survived = False
 
-                att_cleanup_ok, _ = stop_app_process_cleanly(att_diag)
-                post_svc = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-                att_cleanup_verified = att_cleanup_ok and ("PlaybackService" not in post_svc)
+                if preconditions_ok:
+                    att_play_btn = find_wide_control(att_ui_ready, "widget_btn_play_pause", "Play")
+                    if att_play_btn is not None:
+                        apx, apy = center(att_play_btn[1])
+                        adb(["shell", "input", "tap", str(apx), str(apy)], timeout=15)
+
+                    att_ui_playing = wait_for(
+                        lambda: (
+                            lambda r: r
+                            if find_wide_control(r, "widget_btn_play_pause", "Pause") is not None
+                            else None
+                        )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-playing.xml")),
+                        timeout_s=15.0,
+                        interval_s=0.6,
+                    )
+                    att_svc_1 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+                    att_info1, att_ms1 = wait_for(
+                        lambda: (lambda pair: pair if is_state_playing(pair[0]) else None)(sample_playback_state()),
+                        timeout_s=5.0,
+                        interval_s=0.3,
+                    ) or sample_playback_state()
+                    time.sleep(1.2)
+                    att_info2, att_ms2 = sample_playback_state()
+                    att_svc_2 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
+
+                    att_svc_active = "PlaybackService" in att_svc_1 and "PlaybackService" in att_svc_2
+                    att_fgs = "isForeground=true" in att_svc_1 and "isForeground=true" in att_svc_2
+                    att_playing = is_state_playing(att_info1) and is_state_playing(att_info2)
+                    att_p1 = att_info1.get("position_ms")
+                    att_p2 = att_info2.get("position_ms")
+                    att_pos_adv = (
+                        isinstance(att_p1, int)
+                        and isinstance(att_p2, int)
+                        and att_p2 > att_p1
+                        and att_p2 < 115000
+                    )
+
+                    att_pause_btn = find_wide_control(att_ui_playing, "widget_btn_play_pause", "Pause")
+                    if att_pause_btn is not None:
+                        apax, apay = center(att_pause_btn[1])
+                        adb(["shell", "input", "tap", str(apax), str(apay)], timeout=15)
+                    att_ui_paused = wait_for(
+                        lambda: (
+                            lambda r: r
+                            if find_wide_control(r, "widget_btn_play_pause", "Play") is not None
+                            else None
+                        )(dump_ui(out_dir, f"ui-4b-repeat-{attempt}-paused.xml")),
+                        timeout_s=12.0,
+                        interval_s=0.6,
+                    )
+                    att_pause1, att_pause_dump1 = wait_for(
+                        lambda: (lambda pair: pair if is_state_paused(pair[0]) else None)(sample_playback_state()),
+                        timeout_s=5.0,
+                        interval_s=0.3,
+                    ) or sample_playback_state()
+                    time.sleep(1.0)
+                    att_pause2, att_pause_dump2 = sample_playback_state()
+                    att_p_ms1 = att_pause1.get("position_ms")
+                    att_p_ms2 = att_pause2.get("position_ms")
+                    att_paused = (
+                        att_ui_paused is not None
+                        and is_state_paused(att_pause1)
+                        and is_state_paused(att_pause2)
+                        and isinstance(att_p_ms1, int)
+                        and isinstance(att_p_ms2, int)
+                        and abs(att_p_ms2 - att_p_ms1) <= 50
+                        and att_p_ms2 < 115000
+                    )
+
+                att_cleanup_verified, post_svc, post_ms_dump = force_stop_and_verify_clean(att_diag)
 
                 att_lc_slice = adb(["logcat", "-d", "-v", "time"]).stdout.splitlines()[log_offset:]
                 att_lc_filtered = [
@@ -2366,19 +2470,30 @@ def main() -> int:
                             "ExoPlayer",
                             "MediaSession",
                             "WidgetAction",
+                            "WidgetHost",
                             "AudioTrack",
                             PKG,
                         )
                     )
                 ]
+                has_exec_log = any("WidgetActionDispatcher" in ln and "executed_local" in ln for ln in att_lc_filtered)
+                has_release_log = any("WidgetActionDispatcher" in ln and "controller_release" in ln for ln in att_lc_filtered)
+                destroyed_early = any("PlaybackService onDestroy" in ln for ln in att_lc_filtered)
+                controller_survived = att_svc_active and att_fgs and has_exec_log and has_release_log and not destroyed_early
+
                 (out_dir / f"phase4b-repeat-attempt-{attempt}.txt").write_text(
                     "\n".join(att_diag)
-                    + f"\nno_service_before_tap={no_service_before_tap}\n"
-                    + f"pid={att_pid}\n"
+                    + f"\npre_clean_ok={pre_clean_ok}, preconditions_ok={preconditions_ok}, no_service_before_tap={no_service_before_tap}\n"
+                    + f"pid={att_pid}, host_reloaded={host_reloaded}\n"
                     + f"svc_active={att_svc_active}, fgs={att_fgs}, playing={att_playing}, pos=({att_p1}->{att_p2}), "
-                    + f"paused={att_paused}, pause_pos=({att_p_ms1}->{att_p_ms2}), cleanup={att_cleanup_verified}\n"
-                    + "=== SVC_BEFORE ===\n"
+                    + f"controller_survived={controller_survived}, paused={att_paused}, pause_pos=({att_p_ms1}->{att_p_ms2}), "
+                    + f"cleanup={att_cleanup_verified}\n"
+                    + "=== PRE_SVC_CLEANUP ===\n"
+                    + pre_svc_pkg
+                    + "\n=== SVC_BEFORE_TAP ===\n"
                     + svc_before_tap
+                    + "\n=== MEDIA_BEFORE_TAP ===\n"
+                    + ms_before_dump
                     + "\n=== SVC_1 ===\n"
                     + att_svc_1
                     + "\n=== SVC_2 ===\n"
@@ -2391,6 +2506,8 @@ def main() -> int:
                     + att_pause_dump1
                     + "\n=== PAUSE_2 ===\n"
                     + att_pause_dump2
+                    + "\n=== POST_CLEANUP_SVC ===\n"
+                    + post_svc
                     + "\n=== LOGCAT_SLICE ===\n"
                     + "\n".join(att_lc_filtered)
                     + "\n",
@@ -2398,14 +2515,13 @@ def main() -> int:
                 )
 
                 att_pass = (
-                    no_prior_svc
-                    and no_service_before_tap
-                    and bool(att_pid)
+                    preconditions_ok
                     and att_ui_playing is not None
                     and att_svc_active
                     and att_fgs
                     and att_playing
                     and att_pos_adv
+                    and controller_survived
                     and att_paused
                     and att_cleanup_verified
                 )
@@ -2413,7 +2529,8 @@ def main() -> int:
                     repeat_all_pass = False
                 repeat_summaries.append(
                     f"#{attempt}:{'PASS' if att_pass else 'FAIL'}"
-                    f"(svc={att_svc_active},fgs={att_fgs},pos={att_p1}->{att_p2},pause={att_paused},clean={att_cleanup_verified})"
+                    f"(pre={preconditions_ok},svc={att_svc_active},fgs={att_fgs},pos={att_p1}->{att_p2},"
+                    f"survived={controller_survived},pause={att_paused},clean={att_cleanup_verified})"
                 )
 
             record(
@@ -2421,6 +2538,13 @@ def main() -> int:
                 "PASS" if repeat_all_pass else "FAIL",
                 "; ".join(repeat_summaries),
             )
+            # Re-wake MonoApp cleanly so subsequent Launcher3 resize & removal checks receive AppWidget broadcasts.
+            adb_shell_cmd(
+                f"am broadcast -a androidx.profileinstaller.action.SKIP_FILE "
+                f"-n {shlex.quote(PROFILE_RECEIVER)} -f 0x00000020",
+                timeout=20,
+            )
+            wait_for(lambda: get_pid() or None, timeout_s=8.0, interval_s=0.3)
             go_home_ready(out_dir, "ui-4b-cleanup-home.xml")
             lc_raw = adb(["shell", "logcat", "-d", "-v", "time", "-t", "500"], timeout=15).stdout
             lc_lines = [
