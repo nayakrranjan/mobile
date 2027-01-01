@@ -115,20 +115,23 @@ def make_bright_png(path: Path) -> None:
     write_png(path, 240, 240, pixel)
 
 
-def make_tone_wav(path: Path, duration_s: int = 15, freq_hz: float = 440.0) -> None:
+def make_tone_wav(path: Path, duration_s: int = 120, freq_hz: float = 440.0) -> None:
     """Generates a deterministic stereo 16-bit 44.1kHz PCM WAV audio fixture."""
     sample_rate = 44100
-    total_frames = sample_rate * duration_s
     amp = 8000
-    frames = bytearray()
-    for i in range(total_frames):
-        val = int(amp * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
-        frames.extend(struct.pack("<hh", val, val))
+    # Use integer cycles per second so repeating a 1s PCM buffer is seamless and fast.
+    cycles_per_s = max(1, round(freq_hz))
+    one_sec = bytearray()
+    for i in range(sample_rate):
+        val = int(amp * math.sin(2.0 * math.pi * cycles_per_s * i / sample_rate))
+        one_sec.extend(struct.pack("<hh", val, val))
+    one_sec_bytes = bytes(one_sec)
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(bytes(frames))
+        for _ in range(duration_s):
+            wf.writeframesraw(one_sec_bytes)
 
 
 def png_region_mean_rgb(png_path: Path, box: tuple[int, int, int, int]) -> tuple[float, float, float] | None:
@@ -304,6 +307,137 @@ def has_text(root: ET.Element | None, substring: str) -> bool:
         if target in node.attrib.get("content-desc", "").lower():
             return True
     return False
+
+
+def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str, object]:
+    """Parses the Monochrome MediaSession block from `dumpsys media_session`."""
+    lines = media_text.splitlines()
+    in_mono = False
+    session_state: str | None = None
+    session_state_name: str | None = None
+    session_state_code: int | None = None
+    session_pos_ms: int | None = None
+    session_speed: float | None = None
+    session_active: bool | None = None
+    session_desc: str | None = None
+
+    session_header_re = re.compile(r"^\s{2,6}([a-zA-Z0-9_.]+)/[^\s]+\s*\(userId=")
+    pkg_re = re.compile(r"\bpackage=([^\s,]+)")
+    inner_state_re = re.compile(r"PlaybackState\s*\{[^}]*\bstate=([A-Za-z_]+(?:\(\d+\))?|\d+)")
+    pos_re = re.compile(r"\bposition=(-?\d+)")
+    speed_re = re.compile(r"\bspeed=([-+]?\d+(?:\.\d+)?)")
+    desc_re = re.compile(r"\bdescription=(.+)$")
+
+    for line in lines:
+        hdr = session_header_re.match(line)
+        if hdr:
+            if in_mono and session_state is not None:
+                break
+            in_mono = hdr.group(1) == pkg
+            if in_mono:
+                session_state = None
+                session_state_name = None
+                session_state_code = None
+                session_pos_ms = None
+                session_speed = None
+                session_active = None
+                session_desc = None
+            continue
+
+        pm = pkg_re.search(line)
+        if pm:
+            found_pkg = pm.group(1)
+            if in_mono and found_pkg != pkg and session_state is not None:
+                break
+            in_mono = found_pkg == pkg
+            if in_mono:
+                session_state = None
+                session_state_name = None
+                session_state_code = None
+                session_pos_ms = None
+                session_speed = None
+                session_active = None
+                session_desc = None
+            continue
+
+        if "UserRecords" in line or "Sessions Stack" in line:
+            if in_mono and session_state is not None:
+                break
+            in_mono = False
+            continue
+
+        if not in_mono:
+            continue
+
+        if "active=" in line:
+            am = re.search(r"\bactive=(true|false)", line)
+            if am:
+                session_active = am.group(1) == "true"
+
+        if "metadata:" in line:
+            dm = desc_re.search(line)
+            if dm:
+                session_desc = dm.group(1).strip()
+
+        sm = inner_state_re.search(line)
+        if sm:
+            raw_state = sm.group(1)
+            session_state = raw_state
+            code_m = re.match(r"([A-Za-z_]+)\((\d+)\)$", raw_state)
+            if code_m:
+                session_state_name = code_m.group(1).upper()
+                session_state_code = int(code_m.group(2))
+            elif raw_state.isdigit():
+                session_state_code = int(raw_state)
+                session_state_name = {
+                    0: "NONE",
+                    1: "STOPPED",
+                    2: "PAUSED",
+                    3: "PLAYING",
+                    6: "BUFFERING",
+                }.get(session_state_code, raw_state)
+            else:
+                session_state_name = raw_state.upper()
+            pos_m = pos_re.search(line)
+            if pos_m:
+                session_pos_ms = int(pos_m.group(1))
+            sp_m = speed_re.search(line)
+            if sp_m:
+                session_speed = float(sp_m.group(1))
+
+    return {
+        "found": in_mono or session_state is not None,
+        "state": session_state,
+        "state_name": session_state_name,
+        "state_code": session_state_code,
+        "position_ms": session_pos_ms,
+        "speed": session_speed,
+        "active": session_active,
+        "metadata_desc": session_desc,
+    }
+
+
+def parse_monochrome_media_state(media_text: str, pkg: str = PKG) -> tuple[str | None, int | None]:
+    parsed = parse_monochrome_media_session(media_text, pkg=pkg)
+    return parsed["state"], parsed["position_ms"]  # type: ignore[return-value]
+
+
+def is_expanded_player(root: ET.Element | None, expected_track: str | None = None) -> bool:
+    """Detects Monochrome's full expanded Now Playing sheet using stable UI controls."""
+    if root is None:
+        return False
+    has_close = find_node(root, desc="Close") is not None
+    has_header = has_text(root, "PLAYING FROM")
+    control_hits = sum(
+        1
+        for label in ("Shuffle", "Repeat", "Lyrics", "Queue")
+        if has_text(root, label)
+    )
+    if not (has_close and (has_header or control_hits >= 3) and control_hits >= 2):
+        return False
+    if expected_track is not None and not has_text(root, expected_track):
+        return False
+    return True
 
 
 def wait_for(predicate, timeout_s: float = 15.0, interval_s: float = 0.5):
@@ -1583,7 +1717,7 @@ def main() -> int:
             "albumId": "fx-alb-1",
             "albumTitle": "Emulator Fixtures",
             "artwork": dark_uri,
-            "durationMs": 15000,
+            "durationMs": 120000,
             "playable": True,
         }
         track2 = {
@@ -1593,13 +1727,13 @@ def main() -> int:
             "albumId": "fx-alb-2",
             "albumTitle": "Emulator Fixtures",
             "artwork": bright_uri,
-            "durationMs": 15000,
+            "durationMs": 120000,
             "playable": True,
         }
         wav1_local = out_dir / "fx-play-1.wav"
         wav2_local = out_dir / "fx-play-2.wav"
-        make_tone_wav(wav1_local, duration_s=15, freq_hz=440.0)
-        make_tone_wav(wav2_local, duration_s=15, freq_hz=523.25)
+        make_tone_wav(wav1_local, duration_s=120, freq_hz=440.0)
+        make_tone_wav(wav2_local, duration_s=120, freq_hz=554.0)
         wav1_bytes = wav1_local.stat().st_size
         wav2_bytes = wav2_local.stat().st_size
 
@@ -1721,28 +1855,18 @@ def main() -> int:
         )
 
         if phase4b_setup_ok:
-            def parse_monochrome_media_state(media_text: str) -> tuple[str | None, int | None]:
-                lines = media_text.splitlines()
-                in_mono = False
-                for line in lines:
-                    if f"package={PKG}" in line or f" {PKG}/" in line:
-                        in_mono = True
-                    elif in_mono and ("package=" in line or "UserRecords" in line) and PKG not in line:
-                        in_mono = False
-                    if in_mono and "PlaybackState {" in line:
-                        sm = re.search(r"state=([A-Z_0-9()]+)", line)
-                        pm = re.search(r"position=(\d+)", line)
-                        st = sm.group(1) if sm else None
-                        pos = int(pm.group(1)) if pm else None
-                        return st, pos
-                return None, None
-
-            def sample_playback_state() -> tuple[str | None, int | None, str]:
+            def sample_playback_state() -> tuple[dict[str, object], str]:
                 dump = adb(["shell", "dumpsys", "media_session"], timeout=15).stdout
-                st, pos = parse_monochrome_media_state(dump)
-                return st, pos, dump
+                return parse_monochrome_media_session(dump), dump
+
+            def is_state_playing(info: dict[str, object]) -> bool:
+                return info.get("state_name") == "PLAYING" or info.get("state_code") == 3
+
+            def is_state_paused(info: dict[str, object]) -> bool:
+                return info.get("state_name") == "PAUSED" or info.get("state_code") == 2
 
             # 1. Tap Play while app UI is backgrounded (cold-start PlaybackService + FGS promotion)
+            before_play_info, before_play_dump = sample_playback_state()
             play_btn = find_wide_control(ui_4b_ready, "widget_btn_play_pause", "Play")
             if play_btn is not None:
                 px, py = center(play_btn[1])
@@ -1756,22 +1880,42 @@ def main() -> int:
             )
             screencap(out_dir, "09c-phase4b-playing.png")
             svc_dump = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
-            play_st1, play_pos1, media_dump1 = sample_playback_state()
+            play_info1, media_dump1 = sample_playback_state()
             time.sleep(1.2)
-            play_st2, play_pos2, media_dump2 = sample_playback_state()
+            play_info2, media_dump2 = sample_playback_state()
             (out_dir / "phase4b-service-dump.txt").write_text(
-                svc_dump + "\n=== MEDIA_SESSION_1 ===\n" + media_dump1 + "\n=== MEDIA_SESSION_2 ===\n" + media_dump2,
+                svc_dump
+                + "\n=== MEDIA_SESSION_BEFORE_PLAY ===\n"
+                + before_play_dump
+                + "\n=== MEDIA_SESSION_1 ===\n"
+                + media_dump1
+                + "\n=== MEDIA_SESSION_2 ===\n"
+                + media_dump2,
                 encoding="utf-8",
             )
             pb_service_active = "PlaybackService" in svc_dump
-            is_playing_state = bool(play_st2 and ("PLAYING" in play_st2 or play_st2.startswith("3")))
-            pos_advanced = play_pos1 is not None and play_pos2 is not None and play_pos2 > play_pos1
-            play_ok = ui_playing is not None and pb_service_active and is_playing_state and pos_advanced
+            pb_foreground = "isForeground=true" in svc_dump
+            play_pos1 = play_info1.get("position_ms")
+            play_pos2 = play_info2.get("position_ms")
+            is_playing_state = is_state_playing(play_info1) and is_state_playing(play_info2)
+            pos_advanced = (
+                isinstance(play_pos1, int)
+                and isinstance(play_pos2, int)
+                and play_pos2 > play_pos1
+            )
+            play_ok = (
+                ui_playing is not None
+                and pb_service_active
+                and pb_foreground
+                and is_playing_state
+                and pos_advanced
+            )
             record(
                 "Phase 4B widget Play from background & FGS start",
                 "PASS" if play_ok else "FAIL",
                 f"pause_btn_visible={ui_playing is not None}, playback_service_active={pb_service_active}, "
-                f"media_state=({play_st1}->{play_st2}), pos=({play_pos1}->{play_pos2})",
+                f"is_foreground={pb_foreground}, media_state=({play_info1.get('state')}->{play_info2.get('state')}), "
+                f"pos=({play_pos1}->{play_pos2}), before=({before_play_info.get('state')})",
             )
 
             # 2. Tap Heart (TOGGLE_LIKE) and verify Unlike icon + persisted library state
@@ -1812,7 +1956,8 @@ def main() -> int:
                 f"unlike_desc_visible={ui_liked is not None}, persisted_liked_ids={persisted_liked_ids}",
             )
 
-            # 3. Tap Next -> Track 2 ("Solar Flare") updates both wide & compact widgets
+            # 3. Tap Next -> Track 2 ("Solar Flare") updates both widgets & active MediaSession metadata
+            before_next_info, before_next_dump = sample_playback_state()
             next_btn = find_wide_control(ui_liked or ui_playing or ui_4b_ready, "widget_btn_next")
             if next_btn is not None:
                 nx, ny = center(next_btn[1])
@@ -1824,58 +1969,147 @@ def main() -> int:
                 timeout_s=15.0,
                 interval_s=0.6,
             )
+            after_next_info, after_next_dump = wait_for(
+                lambda: (lambda pair: pair if "Solar Flare" in str(pair[0].get("metadata_desc") or "") else None)(
+                    sample_playback_state()
+                ),
+                timeout_s=6.0,
+                interval_s=0.3,
+            ) or sample_playback_state()
+            (out_dir / "phase4b-next-dumps.txt").write_text(
+                "=== BEFORE_NEXT ===\n" + before_next_dump + "\n=== AFTER_NEXT ===\n" + after_next_dump,
+                encoding="utf-8",
+            )
+            next_media_ok = "Solar Flare" in str(after_next_info.get("metadata_desc") or "")
             screencap(out_dir, "09e-phase4b-next-track.png")
             record(
                 "Phase 4B widget Next track transition",
-                "PASS" if ui_next is not None else "FAIL",
-                f"both_widgets_updated_to_solar_flare={ui_next is not None}",
+                "PASS" if (ui_next is not None and next_media_ok) else "FAIL",
+                f"both_widgets_updated={ui_next is not None}, media_meta_before={before_next_info.get('metadata_desc')}, "
+                f"media_meta_after={after_next_info.get('metadata_desc')}, state={after_next_info.get('state')}",
             )
 
             # 4. Verify Previous restart (>3000ms stays on Track 2 near 0ms) & skip (<=3000ms returns to Track 1)
-            past_threshold = wait_for(
-                lambda: (lambda s_p: s_p if (s_p[1] is not None and s_p[1] > 3200) else None)(sample_playback_state()),
-                timeout_s=8.0,
+            past_threshold_pair = wait_for(
+                lambda: (
+                    lambda pair: pair
+                    if (
+                        is_state_playing(pair[0])
+                        and isinstance(pair[0].get("position_ms"), int)
+                        and pair[0]["position_ms"] > 3300
+                        and pair[0]["position_ms"] < 110000
+                    )
+                    else None
+                )(sample_playback_state()),
+                timeout_s=10.0,
                 interval_s=0.4,
             )
             prev_restart_ok = False
             prev_skip_ok = False
-            pos_before_restart = past_threshold[1] if past_threshold else None
+            pos_before_restart = past_threshold_pair[0].get("position_ms") if past_threshold_pair else None
+            before_restart_dump = past_threshold_pair[1] if past_threshold_pair else ""
             pos_after_restart = None
+            pos_before_skip = None
+            after_restart_dump = ""
+            before_skip_dump = ""
+            after_skip_dump = ""
+            after_skip_info: dict[str, object] = {}
+
             prev_btn = find_wide_control(ui_next or ui_liked or ui_playing, "widget_btn_prev")
             if prev_btn is not None:
                 prx, pry = center(prev_btn[1])
                 if pos_before_restart is not None:
+                    # Sample immediately before restart tap, then dispatch restart.
+                    pre_tap_info, before_restart_dump = sample_playback_state()
+                    pos_before_restart = pre_tap_info.get("position_ms")
                     adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
-                    restarted_state = wait_for(
-                        lambda: (lambda s_p: s_p if (s_p[1] is not None and s_p[1] < 2500) else None)(sample_playback_state()),
+                    restarted_pair = wait_for(
+                        lambda: (
+                            lambda pair: pair
+                            if (
+                                isinstance(pair[0].get("position_ms"), int)
+                                and pair[0]["position_ms"] < 2500
+                                and "Solar Flare" in str(pair[0].get("metadata_desc") or "")
+                            )
+                            else None
+                        )(sample_playback_state()),
                         timeout_s=5.0,
-                        interval_s=0.3,
+                        interval_s=0.25,
                     )
-                    pos_after_restart = restarted_state[1] if restarted_state else None
+                    if restarted_pair:
+                        pos_after_restart = restarted_pair[0].get("position_ms")
+                        after_restart_dump = restarted_pair[1]
                     chk_stay = dump_ui(out_dir, "ui-4b-prev-restarted.xml")
                     prev_restart_ok = (
                         pos_after_restart is not None
                         and check_both_widgets_show_fixture(chk_stay, "Solar Flare", "Vector Echo")[0]
                     )
-                adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
-                ui_prev = wait_for(
-                    lambda: (lambda r: r if check_both_widgets_show_fixture(r, "Dawn Chorus", "Monochrome Synth")[0] else None)(
-                        dump_ui(out_dir, "ui-4b-prev-poll.xml")
-                    ),
-                    timeout_s=15.0,
-                    interval_s=0.6,
-                )
-                prev_skip_ok = ui_prev is not None
+
+                # Sample immediately before skip tap while position is <= 2500ms; if dump_ui took >2s,
+                # restart once more near 0ms so the skip tap is guaranteed to land within <=3000ms.
+                pre_skip_info, before_skip_dump = sample_playback_state()
+                pos_before_skip = pre_skip_info.get("position_ms")
+                if not isinstance(pos_before_skip, int) or pos_before_skip > 2500:
+                    adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
+                    reset_pair = wait_for(
+                        lambda: (
+                            lambda pair: pair
+                            if isinstance(pair[0].get("position_ms"), int) and pair[0]["position_ms"] < 1500
+                            else None
+                        )(sample_playback_state()),
+                        timeout_s=5.0,
+                        interval_s=0.2,
+                    )
+                    if reset_pair:
+                        pre_skip_info, before_skip_dump = reset_pair
+                        pos_before_skip = pre_skip_info.get("position_ms")
+                if isinstance(pos_before_skip, int) and pos_before_skip <= 3000:
+                    adb(["shell", "input", "tap", str(prx), str(pry)], timeout=15)
+                    ui_prev = wait_for(
+                        lambda: (lambda r: r if check_both_widgets_show_fixture(r, "Dawn Chorus", "Monochrome Synth")[0] else None)(
+                            dump_ui(out_dir, "ui-4b-prev-poll.xml")
+                        ),
+                        timeout_s=15.0,
+                        interval_s=0.6,
+                    )
+                    after_skip_pair = wait_for(
+                        lambda: (lambda pair: pair if "Dawn Chorus" in str(pair[0].get("metadata_desc") or "") else None)(
+                            sample_playback_state()
+                        ),
+                        timeout_s=5.0,
+                        interval_s=0.3,
+                    )
+                    if after_skip_pair:
+                        after_skip_info, after_skip_dump = after_skip_pair
+                    else:
+                        after_skip_info, after_skip_dump = sample_playback_state()
+                    prev_skip_ok = ui_prev is not None and "Dawn Chorus" in str(after_skip_info.get("metadata_desc") or "")
+                else:
+                    ui_prev = None
             else:
                 ui_prev = None
+
+            (out_dir / "phase4b-prev-dumps.txt").write_text(
+                "=== BEFORE_RESTART ===\n"
+                + before_restart_dump
+                + "\n=== AFTER_RESTART ===\n"
+                + after_restart_dump
+                + "\n=== BEFORE_SKIP ===\n"
+                + before_skip_dump
+                + "\n=== AFTER_SKIP ===\n"
+                + after_skip_dump,
+                encoding="utf-8",
+            )
             record(
                 "Phase 4B widget Previous restart (>3s) & skip (<=3s)",
                 "PASS" if (prev_restart_ok and prev_skip_ok) else "FAIL",
                 f"pos_before_restart={pos_before_restart}, pos_after_restart={pos_after_restart}, "
-                f"restart_ok={prev_restart_ok}, skip_ok={prev_skip_ok}",
+                f"pos_before_skip={pos_before_skip}, restart_ok={prev_restart_ok}, skip_ok={prev_skip_ok}, "
+                f"after_skip_meta={after_skip_info.get('metadata_desc')}",
             )
 
-            # 5. Tap Pause -> returns to "Play" state and stops playback position progression
+            # 5. Tap Pause -> transitions PLAYING -> PAUSED (not ended) and stops playback position progression
+            before_pause_info, before_pause_dump = sample_playback_state()
             pause_btn = find_wide_control(ui_prev or ui_next, "widget_btn_play_pause", "Pause")
             if pause_btn is not None:
                 pax, pay = center(pause_btn[1])
@@ -1887,30 +2121,49 @@ def main() -> int:
                 timeout_s=12.0,
                 interval_s=0.6,
             )
-            pause_st1, pause_pos1, _ = sample_playback_state()
-            time.sleep(1.0)
-            pause_st2, pause_pos2, _ = sample_playback_state()
-            is_paused_state = bool(pause_st2 and ("PAUSED" in pause_st2 or pause_st2.startswith("2")))
-            pos_stopped = pause_pos1 is not None and pause_pos2 is not None and abs(pause_pos2 - pause_pos1) <= 50
+            pause_info1, after_pause_dump1 = wait_for(
+                lambda: (lambda pair: pair if is_state_paused(pair[0]) else None)(sample_playback_state()),
+                timeout_s=5.0,
+                interval_s=0.3,
+            ) or sample_playback_state()
+            time.sleep(1.2)
+            pause_info2, after_pause_dump2 = sample_playback_state()
+            (out_dir / "phase4b-pause-dumps.txt").write_text(
+                "=== BEFORE_PAUSE ===\n"
+                + before_pause_dump
+                + "\n=== AFTER_PAUSE_1 ===\n"
+                + after_pause_dump1
+                + "\n=== AFTER_PAUSE_2 ===\n"
+                + after_pause_dump2,
+                encoding="utf-8",
+            )
+            pause_pos1 = pause_info1.get("position_ms")
+            pause_pos2 = pause_info2.get("position_ms")
+            was_playing_before_pause = is_state_playing(before_pause_info)
+            is_paused_state = is_state_paused(pause_info1) and is_state_paused(pause_info2)
+            not_natural_end = isinstance(pause_pos2, int) and pause_pos2 < 115000
+            pos_stopped = (
+                isinstance(pause_pos1, int)
+                and isinstance(pause_pos2, int)
+                and abs(pause_pos2 - pause_pos1) <= 50
+            )
             screencap(out_dir, "09f-phase4b-paused.png")
             record(
                 "Phase 4B widget Pause stops playback",
-                "PASS" if (ui_paused is not None and is_paused_state and pos_stopped) else "FAIL",
-                f"play_desc_restored={ui_paused is not None}, media_state=({pause_st1}->{pause_st2}), "
-                f"pos=({pause_pos1}->{pause_pos2})",
+                "PASS" if (ui_paused is not None and was_playing_before_pause and is_paused_state and not_natural_end and pos_stopped) else "FAIL",
+                f"play_desc_restored={ui_paused is not None}, "
+                f"media_state=({before_pause_info.get('state')}->{pause_info1.get('state')}->{pause_info2.get('state')}), "
+                f"pos=({before_pause_info.get('position_ms')}->{pause_pos1}->{pause_pos2})",
             )
 
-            # 6. Cold & warm Now Playing navigation (2x2 cold MainActivity start + 4x2 warm onNewIntent)
-            def is_expanded_player(r: ET.Element | None) -> bool:
-                return has_text(r, "Dawn Chorus") and (has_text(r, "Queue") or has_text(r, "Shuffle") or has_text(r, "Close"))
-
+            # 6. Cold & warm Now Playing navigation (2x2 cold launch -> collapse -> 4x2 warm onNewIntent -> collapse -> reopen)
             home_for_open = dump_ui(out_dir, "ui-4b-pre-open.xml")
             compact_widgets = [w for w in collect_workspace_widgets(home_for_open) if classify_workspace_widget(w) == "compact"]
             if compact_widgets:
                 cx, cy = center(compact_widgets[0]["bounds"])
                 adb(["shell", "input", "tap", str(cx), str(cy)], timeout=15)
             ui_cold_opened = wait_for(
-                lambda: (lambda r: r if is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-cold-opened.xml")),
+                lambda: (lambda r: r if is_expanded_player(r, "Dawn Chorus") else None)(dump_ui(out_dir, "ui-4b-cold-opened.xml")),
                 timeout_s=12.0,
                 interval_s=0.6,
             )
@@ -1918,34 +2171,61 @@ def main() -> int:
             cold_main_resumed = f"{PKG}/.MainActivity" in act_dump_cold
             screencap(out_dir, "09g-phase4b-cold-open-player.png")
 
-            # Collapse player to Home tab inside warm MainActivity, return to launcher, then tap 4x2 wide card
-            close_node = find_node(ui_cold_opened, desc="Close") if ui_cold_opened is not None else None
-            if close_node is not None:
-                clx, cly = center(close_node[1])
-                adb(["shell", "input", "tap", str(clx), str(cly)], timeout=15)
-            else:
-                adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=15)
-            wait_for(
-                lambda: (lambda r: r if not is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-collapsed-poll.xml")),
-                timeout_s=8.0,
-                interval_s=0.4,
-            )
+            def collapse_expanded_player(expanded_xml: ET.Element | None, tag: str) -> bool:
+                close_node = find_node(expanded_xml, desc="Close") if expanded_xml is not None else None
+                if close_node is not None:
+                    clx, cly = center(close_node[1])
+                    adb(["shell", "input", "tap", str(clx), str(cly)], timeout=15)
+                else:
+                    adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=15)
+                collapsed = wait_for(
+                    lambda: (lambda r: r if (r is not None and not is_expanded_player(r)) else None)(
+                        dump_ui(out_dir, f"ui-4b-collapsed-{tag}.xml")
+                    ),
+                    timeout_s=8.0,
+                    interval_s=0.4,
+                )
+                return collapsed is not None
+
+            cold_collapsed = collapse_expanded_player(ui_cold_opened, "cold")
             home_warm = go_home_ready(out_dir, "ui-4b-warm-home.xml")
             wide_title_node = find_wide_control(home_warm, "widget_title")
             if wide_title_node is not None:
                 wtx, wty = center(wide_title_node[1])
                 adb(["shell", "input", "tap", str(wtx), str(wty)], timeout=15)
             ui_warm_opened = wait_for(
-                lambda: (lambda r: r if is_expanded_player(r) else None)(dump_ui(out_dir, "ui-4b-warm-opened.xml")),
+                lambda: (lambda r: r if is_expanded_player(r, "Dawn Chorus") else None)(dump_ui(out_dir, "ui-4b-warm-opened.xml")),
                 timeout_s=12.0,
                 interval_s=0.6,
             )
             screencap(out_dir, "09h-phase4b-warm-open-player.png")
+
+            warm_collapsed = collapse_expanded_player(ui_warm_opened, "warm")
+            home_reopen = go_home_ready(out_dir, "ui-4b-reopen-home.xml")
+            reopen_compact = [w for w in collect_workspace_widgets(home_reopen) if classify_workspace_widget(w) == "compact"]
+            if reopen_compact:
+                rx, ry = center(reopen_compact[0]["bounds"])
+                adb(["shell", "input", "tap", str(rx), str(ry)], timeout=15)
+            ui_reopened = wait_for(
+                lambda: (lambda r: r if is_expanded_player(r, "Dawn Chorus") else None)(dump_ui(out_dir, "ui-4b-reopened.xml")),
+                timeout_s=12.0,
+                interval_s=0.6,
+            )
+            screencap(out_dir, "09i-phase4b-reopened-player.png")
+            nav_pass = (
+                cold_main_resumed
+                and ui_cold_opened is not None
+                and cold_collapsed
+                and ui_warm_opened is not None
+                and warm_collapsed
+                and ui_reopened is not None
+            )
             record(
                 "Phase 4B cold & warm Now Playing navigation",
-                "PASS" if (cold_main_resumed and ui_cold_opened is not None and ui_warm_opened is not None) else "FAIL",
+                "PASS" if nav_pass else "FAIL",
                 f"cold_main={cold_main_resumed}, cold_expanded={ui_cold_opened is not None}, "
-                f"warm_on_new_intent_expanded={ui_warm_opened is not None}",
+                f"cold_collapsed={cold_collapsed}, warm_on_new_intent_expanded={ui_warm_opened is not None}, "
+                f"warm_collapsed={warm_collapsed}, repeated_reopen_expanded={ui_reopened is not None}",
             )
             go_home_ready(out_dir, "ui-4b-cleanup-home.xml")
             lc_raw = adb(["shell", "logcat", "-d", "-v", "time", "-t", "500"], timeout=15).stdout
