@@ -256,7 +256,36 @@ class WidgetActionDispatcherTest {
         cancelledDispatcher.dispatch(action(WidgetAction.TOGGLE_PLAY_PAUSE, "t1")) {
             canceledCallback.set(true)
         }
-        assertTrue(canceledCallback.get())
+        assertTrue(
+            "Dispatch on an already-cancelled scope must invoke receiver completion callback synchronously",
+            canceledCallback.get(),
+        )
+
+        // Dispatch cancelled right after launching on a non-immediate dispatcher must still complete once.
+        val asyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val asyncCancelledDispatcher = WidgetActionDispatcher(
+            scope = asyncScope,
+            remotePlayback = { null },
+            sendRemoteCommand = {},
+            isPartyFollowing = { false },
+            isPartyBlocked = { false },
+            isPartyWaiting = { false },
+            authoritativeLibrary = { AuthoritativeLibrary(emptyLibrary(), ready = true) },
+            toggleLike = {},
+            widgetObserver = observer,
+            hasInstalledWidgets = { true },
+            sessionClientFactory = { null },
+            resumeInspector = { ResumeInspection.Unavailable },
+        )
+        val asyncFinished = CompletableDeferred<Unit>()
+        val asyncCallbacks = AtomicInteger(0)
+        asyncCancelledDispatcher.dispatch(action(WidgetAction.TOGGLE_PLAY_PAUSE, "t1")) {
+            asyncCallbacks.incrementAndGet()
+            asyncFinished.complete(Unit)
+        }
+        asyncScope.cancel()
+        asyncFinished.await()
+        assertEquals("Cancelled async dispatch must invoke completion callback exactly once", 1, asyncCallbacks.get())
     }
 
     @Test

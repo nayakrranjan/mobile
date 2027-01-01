@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -110,6 +111,10 @@ class WidgetActionDispatcher internal constructor(
             if (completed.compareAndSet(false, true)) {
                 onComplete()
             }
+        }
+        if (!scope.isActive) {
+            finishOnce()
+            return
         }
         val job = scope.launch {
             try {
