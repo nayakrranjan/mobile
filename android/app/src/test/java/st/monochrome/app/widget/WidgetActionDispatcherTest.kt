@@ -569,12 +569,14 @@ class WidgetActionDispatcherTest {
         val savedTrack = sampleTrack("cold-own-1")
         var releasedBeforeOwnership = false
         var ownershipReleaseCount = 0
+        val enteredBarrier = CompletableDeferred<Unit>()
 
         val ownershipClient = object : WidgetPlaybackSessionClient {
             override val player: Player get() = player
 
             override suspend fun awaitDispatchBarrier(waitForPlaybackStart: Boolean) {
                 assertTrue("Cold-start Play must wait for playback start & ownership", waitForPlaybackStart)
+                enteredBarrier.complete(Unit)
                 WidgetActionDispatcher.awaitPlaybackStartAndOwnership(
                     player = player,
                     mainDispatcher = Dispatchers.Main.immediate,
@@ -612,20 +614,17 @@ class WidgetActionDispatcherTest {
             completed.complete(Unit)
         }
 
-        // Let restore and local prepare()+play() run, while PlaybackService ownership has not fired yet.
-        val mainShadow = Shadows.shadowOf(Looper.getMainLooper())
-        repeat(5) {
-            mainShadow.idleFor(5, TimeUnit.MILLISECONDS)
-            mainShadow.idle()
-        }
-        assertTrue(player.isPlaying)
+        // Wait deterministically until initial restore + prepare()+play() enter the ownership barrier.
+        enteredBarrier.await()
+        assertTrue("Player must be actively playing before controller release", player.isPlaying)
+        assertFalse("Service ownership must not be marked before onStartCommand", observer.isPlaybackServiceOwned())
         assertEquals("Controller must remain bound before PlaybackService onStartCommand", 0, ownershipReleaseCount)
         assertFalse("Broadcast callback must remain open before service ownership", completed.isCompleted)
 
         observer.markPlaybackServiceStarted(player)
         completed.await()
         assertFalse("Controller must never release before PlaybackService takes ownership", releasedBeforeOwnership)
-        assertEquals(1, ownershipReleaseCount)
+        assertEquals("Controller must be released once after service ownership", 1, ownershipReleaseCount)
     }
 
     private fun action(act: WidgetAction, trackId: String) =
