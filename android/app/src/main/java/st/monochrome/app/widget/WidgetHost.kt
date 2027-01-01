@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.widget.RemoteViews
 
 /**
@@ -239,6 +240,11 @@ class WidgetHost internal constructor(
                 // Isolate launcher/Binder failures per widget instance so remaining widgets still update.
                 val updated = runCatching { widgetUpdater(widgetId, views) }.isSuccess
                 if (updated && !isPlaceholder) {
+                    Log.i(
+                        TAG,
+                        "updated size=$size widgetId=$widgetId active=${rendered.displayState.isActive} " +
+                            "playing=${rendered.displayState.isPlaying}",
+                    )
                     synchronized(stateLock) {
                         if (latestAuthoritativeSeq == expectedSeq) {
                             if (latestDeliveredSeq != expectedSeq) {
@@ -254,6 +260,7 @@ class WidgetHost internal constructor(
     }
 
     private companion object {
+        const val TAG = "WidgetHost"
         val PLACEHOLDER_RENDER = WidgetRenderedState(
             displayState = WidgetDisplayState.EMPTY,
             artwork = WidgetArtworkResult(null, WidgetPaletteGenerator.DEFAULT),
