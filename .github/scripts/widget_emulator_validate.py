@@ -309,15 +309,21 @@ def has_text(root: ET.Element | None, substring: str) -> bool:
     return False
 
 
-def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str, object]:
+def parse_monochrome_media_session(
+    media_text: str,
+    pkg: str = PKG,
+    observed_at_ms: int | None = None,
+) -> dict[str, object]:
     """Parses the Monochrome MediaSession block from `dumpsys media_session`."""
     lines = media_text.splitlines()
     in_mono = False
+    session_tag: str | None = None
     session_state: str | None = None
     session_state_name: str | None = None
     session_state_code: int | None = None
     session_pos_ms: int | None = None
     session_speed: float | None = None
+    session_updated_ms: int | None = None
     session_active: bool | None = None
     session_desc: str | None = None
 
@@ -326,6 +332,7 @@ def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str,
     inner_state_re = re.compile(r"PlaybackState\s*\{[^}]*\bstate=([A-Za-z_]+(?:\(\d+\))?|\d+)")
     pos_re = re.compile(r"\bposition=(-?\d+)")
     speed_re = re.compile(r"\bspeed=([-+]?\d+(?:\.\d+)?)")
+    updated_re = re.compile(r"\bupdated=(-?\d+)")
     desc_re = re.compile(r"\bdescription=(.+)$")
 
     for line in lines:
@@ -335,11 +342,13 @@ def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str,
                 break
             in_mono = hdr.group(1) == pkg
             if in_mono:
+                session_tag = line.strip()
                 session_state = None
                 session_state_name = None
                 session_state_code = None
                 session_pos_ms = None
                 session_speed = None
+                session_updated_ms = None
                 session_active = None
                 session_desc = None
             continue
@@ -356,6 +365,7 @@ def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str,
                 session_state_code = None
                 session_pos_ms = None
                 session_speed = None
+                session_updated_ms = None
                 session_active = None
                 session_desc = None
             continue
@@ -404,16 +414,164 @@ def parse_monochrome_media_session(media_text: str, pkg: str = PKG) -> dict[str,
             sp_m = speed_re.search(line)
             if sp_m:
                 session_speed = float(sp_m.group(1))
+            up_m = updated_re.search(line)
+            if up_m:
+                session_updated_ms = int(up_m.group(1))
 
+    obs_ms = observed_at_ms if observed_at_ms is not None else int(time.monotonic() * 1000)
     return {
         "found": in_mono or session_state is not None,
+        "session_tag": session_tag,
         "state": session_state,
         "state_name": session_state_name,
         "state_code": session_state_code,
         "position_ms": session_pos_ms,
         "speed": session_speed,
+        "updated_ms": session_updated_ms,
+        "observed_at_ms": obs_ms,
         "active": session_active,
         "metadata_desc": session_desc,
+    }
+
+
+def evaluate_playback_advancement(
+    play_samples: list[dict[str, object]],
+    *,
+    pause_samples: list[dict[str, object]] | None = None,
+    expected_track_desc: str | None = None,
+    play_dispatched: bool = True,
+    fgs_owned: bool = True,
+    controller_survived: bool = True,
+    paused_verified: bool = True,
+    max_track_ms: int = 115000,
+) -> dict[str, object]:
+    """
+    Verifies real playback position advancement without position extrapolation.
+
+    Accepts either:
+    - Fresh advancing PLAYING samples (`last_pos > first_pos`, fresh `updated_ms` when present), or
+    - When Android MediaSession holds a stale cached PLAYING sample (`updated_ms` unchanged across
+      the poll window), authoritative PAUSED samples proving real progression (`pause_pos > first_pos`,
+      `pause_updated > first_updated`, same session/track, and independent Play/FGS/Pause proof).
+    """
+    valid_play = [
+        s
+        for s in play_samples
+        if (s.get("state_name") == "PLAYING" or s.get("state_code") == 3)
+        and isinstance(s.get("position_ms"), int)
+    ]
+    if len(valid_play) < 2:
+        return {"advanced": False, "reason": "insufficient_playing_samples"}
+
+    first = valid_play[0]
+    last = valid_play[-1]
+    p1 = int(first["position_ms"])  # type: ignore[arg-type]
+    p2 = int(last["position_ms"])  # type: ignore[arg-type]
+    u1 = first.get("updated_ms")
+    u2 = last.get("updated_ms")
+
+    all_samples = list(valid_play) + [s for s in (pause_samples or []) if s.get("found")]
+    session_tags = {s.get("session_tag") for s in all_samples if s.get("session_tag")}
+    if len(session_tags) > 1:
+        return {"advanced": False, "reason": "session_changed", "first_pos": p1, "last_pos": p2}
+
+    if expected_track_desc:
+        for s in all_samples:
+            desc = s.get("metadata_desc")
+            if desc is not None and expected_track_desc not in str(desc):
+                return {"advanced": False, "reason": "track_mismatch", "first_pos": p1, "last_pos": p2}
+
+    if p2 >= max_track_ms:
+        return {"advanced": False, "reason": "near_or_past_end_of_track", "first_pos": p1, "last_pos": p2}
+
+    fresh_play_update = (
+        isinstance(u1, int) and isinstance(u2, int) and u2 > u1
+    )
+    stale_cached_play = (
+        isinstance(u1, int) and isinstance(u2, int) and u2 == u1 and p2 == p1
+    )
+
+    if p2 > p1 and (fresh_play_update or u1 is None or u2 is None):
+        return {
+            "advanced": True,
+            "reason": "fresh_playing_advance",
+            "playing_stale": False,
+            "stalled": False,
+            "first_pos": p1,
+            "last_pos": p2,
+        }
+
+    if fresh_play_update and p2 <= p1:
+        return {
+            "advanced": False,
+            "reason": "stalled_playing_fresh_timestamp",
+            "playing_stale": False,
+            "stalled": True,
+            "first_pos": p1,
+            "last_pos": p2,
+        }
+
+    if not stale_cached_play and p2 <= p1:
+        return {
+            "advanced": False,
+            "reason": "playing_position_not_advancing",
+            "playing_stale": False,
+            "stalled": True,
+            "first_pos": p1,
+            "last_pos": p2,
+        }
+
+    # Playing samples had identical cached updated_ms and position_ms; check authoritative PAUSED fallback.
+    if not (play_dispatched and fgs_owned and controller_survived and paused_verified):
+        return {
+            "advanced": False,
+            "reason": "stale_playing_missing_independent_lifecycle_proof",
+            "playing_stale": True,
+            "stalled": False,
+            "first_pos": p1,
+            "last_pos": p2,
+        }
+
+    valid_pause = [
+        s
+        for s in (pause_samples or [])
+        if (s.get("state_name") == "PAUSED" or s.get("state_code") == 2)
+        and isinstance(s.get("position_ms"), int)
+    ]
+    if len(valid_pause) < 2:
+        return {
+            "advanced": False,
+            "reason": "stale_playing_without_pause_samples",
+            "playing_stale": True,
+            "stalled": False,
+            "first_pos": p1,
+            "last_pos": p2,
+        }
+
+    pa1 = valid_pause[0]
+    pa2 = valid_pause[-1]
+    pp1 = int(pa1["position_ms"])  # type: ignore[arg-type]
+    pp2 = int(pa2["position_ms"])  # type: ignore[arg-type]
+    pu1 = pa1.get("updated_ms")
+    if pp1 > p1 and pp2 < max_track_ms and abs(pp2 - pp1) <= 50 and (not isinstance(u1, int) or not isinstance(pu1, int) or pu1 > u1):
+        return {
+            "advanced": True,
+            "reason": "paused_position_fallback",
+            "playing_stale": True,
+            "stalled": False,
+            "first_pos": p1,
+            "last_pos": p2,
+            "pause_pos": pp1,
+        }
+
+    return {
+        "advanced": False,
+        "reason": "stalled_at_pause",
+        "playing_stale": True,
+        "stalled": True,
+        "first_pos": p1,
+        "last_pos": p2,
+        "pause_pos": pp1,
     }
 
 
@@ -1865,6 +2023,34 @@ def main() -> int:
             def is_state_paused(info: dict[str, object]) -> bool:
                 return info.get("state_name") == "PAUSED" or info.get("state_code") == 2
 
+            def poll_fresh_playing_sample(
+                first_info: dict[str, object],
+                *,
+                timeout_s: float = 4.5,
+                interval_s: float = 0.4,
+            ) -> tuple[dict[str, object], str]:
+                first_pos = first_info.get("position_ms")
+                first_upd = first_info.get("updated_ms")
+                time.sleep(1.2)
+                latest_pair = sample_playback_state()
+                deadline = time.monotonic() + max(0.0, timeout_s - 1.2)
+                while time.monotonic() < deadline:
+                    info, _ = latest_pair
+                    pos = info.get("position_ms")
+                    upd = info.get("updated_ms")
+                    fresh_ts = not isinstance(first_upd, int) or not isinstance(upd, int) or upd > first_upd
+                    if (
+                        is_state_playing(info)
+                        and isinstance(pos, int)
+                        and isinstance(first_pos, int)
+                        and pos > first_pos
+                        and fresh_ts
+                    ):
+                        return latest_pair
+                    time.sleep(interval_s)
+                    latest_pair = sample_playback_state()
+                return latest_pair
+
             # 1. Tap Play while app UI is backgrounded (cold-start PlaybackService + FGS promotion)
             before_play_info, before_play_dump = sample_playback_state()
             play_btn = find_wide_control(ui_4b_ready, "widget_btn_play_pause", "Play")
@@ -1881,8 +2067,7 @@ def main() -> int:
             screencap(out_dir, "09c-phase4b-playing.png")
             svc_dump = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
             play_info1, media_dump1 = sample_playback_state()
-            time.sleep(1.2)
-            play_info2, media_dump2 = sample_playback_state()
+            play_info2, media_dump2 = poll_fresh_playing_sample(play_info1)
             (out_dir / "phase4b-service-dump.txt").write_text(
                 svc_dump
                 + "\n=== MEDIA_SESSION_BEFORE_PLAY ===\n"
@@ -1898,11 +2083,15 @@ def main() -> int:
             play_pos1 = play_info1.get("position_ms")
             play_pos2 = play_info2.get("position_ms")
             is_playing_state = is_state_playing(play_info1) and is_state_playing(play_info2)
-            pos_advanced = (
-                isinstance(play_pos1, int)
-                and isinstance(play_pos2, int)
-                and play_pos2 > play_pos1
+            play_adv = evaluate_playback_advancement(
+                [play_info1, play_info2],
+                expected_track_desc="Dawn Chorus",
+                play_dispatched=True,
+                fgs_owned=pb_service_active and pb_foreground,
+                controller_survived=pb_service_active and pb_foreground,
+                paused_verified=False,
             )
+            pos_advanced = bool(play_adv["advanced"])
             play_ok = (
                 ui_playing is not None
                 and pb_service_active
@@ -1915,7 +2104,8 @@ def main() -> int:
                 "PASS" if play_ok else "FAIL",
                 f"pause_btn_visible={ui_playing is not None}, playback_service_active={pb_service_active}, "
                 f"is_foreground={pb_foreground}, media_state=({play_info1.get('state')}->{play_info2.get('state')}), "
-                f"pos=({play_pos1}->{play_pos2}), before=({before_play_info.get('state')})",
+                f"pos=({play_pos1}->{play_pos2}), updated=({play_info1.get('updated_ms')}->{play_info2.get('updated_ms')}), "
+                f"adv_reason={play_adv.get('reason')}, before=({before_play_info.get('state')})",
             )
 
             # 2. Tap Heart (TOGGLE_LIKE) and verify Unlike icon + persisted library state
@@ -2374,6 +2564,7 @@ def main() -> int:
                 att_ms2 = ""
                 att_p1 = None
                 att_p2 = None
+                att_adv: dict[str, object] = {"advanced": False, "reason": "not_run"}
                 att_svc_active = False
                 att_fgs = False
                 att_playing = False
@@ -2409,8 +2600,7 @@ def main() -> int:
                         timeout_s=5.0,
                         interval_s=0.3,
                     ) or sample_playback_state()
-                    time.sleep(1.2)
-                    att_info2, att_ms2 = sample_playback_state()
+                    att_info2, att_ms2 = poll_fresh_playing_sample(att_info1, timeout_s=4.5, interval_s=0.4)
                     att_svc_2 = adb(["shell", "dumpsys", "activity", "services", PKG], timeout=15).stdout
 
                     att_svc_active = "PlaybackService" in att_svc_1 and "PlaybackService" in att_svc_2
@@ -2418,12 +2608,6 @@ def main() -> int:
                     att_playing = is_state_playing(att_info1) and is_state_playing(att_info2)
                     att_p1 = att_info1.get("position_ms")
                     att_p2 = att_info2.get("position_ms")
-                    att_pos_adv = (
-                        isinstance(att_p1, int)
-                        and isinstance(att_p2, int)
-                        and att_p2 > att_p1
-                        and att_p2 < 115000
-                    )
 
                     att_pause_btn = find_wide_control(att_ui_playing, "widget_btn_play_pause", "Pause")
                     if att_pause_btn is not None:
@@ -2480,13 +2664,28 @@ def main() -> int:
                 has_release_log = any("WidgetActionDispatcher" in ln and "controller_release" in ln for ln in att_lc_filtered)
                 destroyed_early = any("PlaybackService onDestroy" in ln for ln in att_lc_filtered)
                 controller_survived = att_svc_active and att_fgs and has_exec_log and has_release_log and not destroyed_early
+                if preconditions_ok:
+                    att_adv = evaluate_playback_advancement(
+                        [att_info1, att_info2],
+                        pause_samples=[att_pause1, att_pause2],
+                        expected_track_desc="Dawn Chorus",
+                        play_dispatched=has_exec_log,
+                        fgs_owned=att_svc_active and att_fgs,
+                        controller_survived=controller_survived,
+                        paused_verified=att_paused,
+                    )
+                    att_pos_adv = bool(att_adv["advanced"])
 
                 (out_dir / f"phase4b-repeat-attempt-{attempt}.txt").write_text(
                     "\n".join(att_diag)
                     + f"\npre_clean_ok={pre_clean_ok}, preconditions_ok={preconditions_ok}, no_service_before_tap={no_service_before_tap}\n"
                     + f"pid={att_pid}, host_reloaded={host_reloaded}\n"
                     + f"svc_active={att_svc_active}, fgs={att_fgs}, playing={att_playing}, pos=({att_p1}->{att_p2}), "
-                    + f"controller_survived={controller_survived}, paused={att_paused}, pause_pos=({att_p_ms1}->{att_p_ms2}), "
+                    + f"updated=({att_info1.get('updated_ms')}->{att_info2.get('updated_ms')}), "
+                    + f"observed=({att_info1.get('observed_at_ms')}->{att_info2.get('observed_at_ms')}), "
+                    + f"adv_reason={att_adv.get('reason')}, controller_survived={controller_survived}, "
+                    + f"paused={att_paused}, pause_pos=({att_p_ms1}->{att_p_ms2}), "
+                    + f"pause_updated=({att_pause1.get('updated_ms')}->{att_pause2.get('updated_ms')}), "
                     + f"cleanup={att_cleanup_verified}\n"
                     + "=== PRE_SVC_CLEANUP ===\n"
                     + pre_svc_pkg
@@ -2530,6 +2729,7 @@ def main() -> int:
                 repeat_summaries.append(
                     f"#{attempt}:{'PASS' if att_pass else 'FAIL'}"
                     f"(pre={preconditions_ok},svc={att_svc_active},fgs={att_fgs},pos={att_p1}->{att_p2},"
+                    f"pause_pos={att_p_ms1}->{att_p_ms2},adv={att_adv.get('reason')},"
                     f"survived={controller_survived},pause={att_paused},clean={att_cleanup_verified})"
                 )
 

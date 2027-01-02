@@ -46,37 +46,114 @@ Sessions Stack - have 2 sessions:
 """
 
 
-def build_dump(state: str, pos: int, speed: float = 1.0, desc: str = "Dawn Chorus, Monochrome Synth, Emulator Fixtures") -> str:
+def build_dump(
+    state: str,
+    pos: int,
+    speed: float = 1.0,
+    desc: str = "Dawn Chorus, Monochrome Synth, Emulator Fixtures",
+    updated: int = 200,
+) -> str:
     return (
         SAMPLE_DUMP_TEMPLATE
         .replace("__STATE__", state)
         .replace("__POS__", str(pos))
         .replace("__SPEED__", str(speed))
         .replace("__DESC__", desc)
+        .replace("updated=200", f"updated={updated}")
     )
 
 
 class WidgetEmulatorValidateTest(unittest.TestCase):
     def test_parses_monochrome_states_ignoring_unrelated_bluetooth_session(self) -> None:
         cases = [
-            ("PLAYING(3)", 3033, 1.0, "PLAYING", 3),
-            ("PAUSED(2)", 4120, 0.0, "PAUSED", 2),
-            ("BUFFERING(6)", 0, 0.0, "BUFFERING", 6),
-            ("STOPPED(1)", 0, 0.0, "STOPPED", 1),
+            ("PLAYING(3)", 3033, 1.0, "PLAYING", 3, 240100),
+            ("PAUSED(2)", 4120, 0.0, "PAUSED", 2, 243500),
+            ("BUFFERING(6)", 0, 0.0, "BUFFERING", 6, 239000),
+            ("STOPPED(1)", 0, 0.0, "STOPPED", 1, 245000),
         ]
-        for raw_state, pos, speed, expected_name, expected_code in cases:
-            dump = build_dump(raw_state, pos, speed)
-            parsed = v.parse_monochrome_media_session(dump)
+        for raw_state, pos, speed, expected_name, expected_code, updated in cases:
+            dump = build_dump(raw_state, pos, speed, updated=updated)
+            parsed = v.parse_monochrome_media_session(dump, observed_at_ms=5000)
             self.assertTrue(parsed["found"])
             self.assertEqual(raw_state, parsed["state"])
             self.assertEqual(expected_name, parsed["state_name"])
             self.assertEqual(expected_code, parsed["state_code"])
             self.assertEqual(pos, parsed["position_ms"])
             self.assertEqual(speed, parsed["speed"])
+            self.assertEqual(updated, parsed["updated_ms"])
+            self.assertEqual(5000, parsed["observed_at_ms"])
             self.assertTrue(parsed["active"])
             self.assertIn("Dawn Chorus", str(parsed["metadata_desc"]))
             st_pair = v.parse_monochrome_media_state(dump)
             self.assertEqual((raw_state, pos), st_pair)
+
+    def test_stale_playing_samples_with_authoritative_paused_advancement(self) -> None:
+        s1 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=239739), observed_at_ms=1000)
+        s2 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=239739), observed_at_ms=2200)
+        p1 = v.parse_monochrome_media_session(build_dump("PAUSED(2)", 3039, 0.0, updated=243118), observed_at_ms=4000)
+        p2 = v.parse_monochrome_media_session(build_dump("PAUSED(2)", 3039, 0.0, updated=243118), observed_at_ms=5000)
+
+        res = v.evaluate_playback_advancement(
+            [s1, s2],
+            pause_samples=[p1, p2],
+            expected_track_desc="Dawn Chorus",
+            play_dispatched=True,
+            fgs_owned=True,
+            controller_survived=True,
+            paused_verified=True,
+        )
+        self.assertTrue(res["advanced"])
+        self.assertEqual("paused_position_fallback", res["reason"])
+
+        # Missing FGS/controller survival must reject fallback even when PAUSED moved.
+        missing_proof = v.evaluate_playback_advancement(
+            [s1, s2],
+            pause_samples=[p1, p2],
+            expected_track_desc="Dawn Chorus",
+            play_dispatched=True,
+            fgs_owned=False,
+            controller_survived=True,
+            paused_verified=True,
+        )
+        self.assertFalse(missing_proof["advanced"])
+
+    def test_rejects_genuinely_stalled_playback_and_track_changes(self) -> None:
+        # Fresh timestamp while PLAYING but position remains stuck at 0 -> stalled!
+        f1 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=1000), observed_at_ms=1000)
+        f2 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=2500), observed_at_ms=2500)
+        p1 = v.parse_monochrome_media_session(build_dump("PAUSED(2)", 0, 0.0, updated=3000), observed_at_ms=3000)
+        p2 = v.parse_monochrome_media_session(build_dump("PAUSED(2)", 0, 0.0, updated=4000), observed_at_ms=4000)
+        stalled = v.evaluate_playback_advancement([f1, f2], pause_samples=[p1, p2], expected_track_desc="Dawn Chorus")
+        self.assertFalse(stalled["advanced"])
+        self.assertTrue(stalled["stalled"])
+
+        # Stale PLAYING followed by PAUSED still at 0 -> stalled!
+        s1 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=1000))
+        s2 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=1000))
+        stalled_pause = v.evaluate_playback_advancement([s1, s2], pause_samples=[p1, p2], expected_track_desc="Dawn Chorus")
+        self.assertFalse(stalled_pause["advanced"])
+
+        # Track change between PLAYING and PAUSED must be rejected.
+        wrong_track_p1 = v.parse_monochrome_media_session(
+            build_dump("PAUSED(2)", 3039, 0.0, desc="Solar Flare, Vector Echo", updated=243118),
+        )
+        wrong_track_p2 = v.parse_monochrome_media_session(
+            build_dump("PAUSED(2)", 3039, 0.0, desc="Solar Flare, Vector Echo", updated=243118),
+        )
+        track_changed = v.evaluate_playback_advancement(
+            [s1, s2],
+            pause_samples=[wrong_track_p1, wrong_track_p2],
+            expected_track_desc="Dawn Chorus",
+        )
+        self.assertFalse(track_changed["advanced"])
+        self.assertEqual("track_mismatch", track_changed["reason"])
+
+    def test_accepts_normal_advancing_playing_samples(self) -> None:
+        a1 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 0, 1.0, updated=1000))
+        a2 = v.parse_monochrome_media_session(build_dump("PLAYING(3)", 1850, 1.0, updated=2850))
+        res = v.evaluate_playback_advancement([a1, a2], expected_track_desc="Dawn Chorus")
+        self.assertTrue(res["advanced"])
+        self.assertEqual("fresh_playing_advance", res["reason"])
 
     def test_returns_none_when_only_bluetooth_session_exists(self) -> None:
         bt_only = SAMPLE_DUMP_TEMPLATE.split("  st.monochrome.app/")[0]
